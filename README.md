@@ -13,7 +13,7 @@
 <p align="center">
   <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-ffffff?style=flat-square&labelColor=000000">
   <img alt="Platform: PS4 with GoldHEN" src="https://img.shields.io/badge/platform-PS4%20%C2%B7%20GoldHEN-ffffff?style=flat-square&labelColor=000000">
-  <img alt="Based on Eden" src="https://img.shields.io/badge/based%20on-Eden-ffffff?style=flat-square&labelColor=000000">
+  <img alt="Based on Switch Emu, an Eden fork" src="https://img.shields.io/badge/based%20on-Switch%20Emu%20%C2%B7%20Eden%20fork-ffffff?style=flat-square&labelColor=000000">
 </p>
 
 <p align="center">
@@ -30,18 +30,19 @@
 installs as a `.pkg`, starts from the PS4 home screen and is played with a DualShock 4. No PC,
 no streaming: the games run on the PS4 itself.
 
-It is a port of the [Eden](https://git.eden-emu.dev/eden-emu/eden) emulator, with its own
-console launcher built for the TV.
+It is based on [PS4 Switch Emu](https://github.com/ps4-switch-emu/ps4-switch-emu), a PS4 port
+of the [Eden](https://git.eden-emu.dev/eden-emu/eden) emulator, with its own console launcher
+built for the TV.
 
 <p align="center">
-  <img src="docs/images/01-games.png" width="49%" alt="Game library as a grid">
-  <img src="docs/images/02b-games-row.png" width="49%" alt="Game library as one row, console style">
+  <img src="docs/images/game-pico-park.jpg" width="49%" alt="Pico Park at 60 fps">
+  <img src="docs/images/game-metroid-dread.jpg" width="49%" alt="Metroid Dread">
 </p>
 <p align="center">
-  <img src="docs/images/09-home-menu.png" width="49%" alt="In-game Home menu">
-  <img src="docs/images/12-overlay-detailed.png" width="49%" alt="Performance overlay">
+  <img src="docs/images/game-boomerang-fu.jpg" width="49%" alt="Boomerang Fu">
+  <img src="docs/images/game-zelda-totk.jpg" width="49%" alt="Zelda: Tears of the Kingdom">
 </p>
-<p align="center"><sub>Launcher screenshots with placeholder games.</sub></p>
+<p align="center"><sub>Real screenshots from a PS4 Slim, with the performance overlay on.</sub></p>
 
 | | |
 |---|---|
@@ -104,8 +105,10 @@ send a game report through this repository's issues.
 
 ## Credits and license
 
-Built on the work of:
+Omni-Station is made by **Olusen_Bg**, and built on the work of:
 
+- [PS4 Switch Emu](https://github.com/ps4-switch-emu/ps4-switch-emu), the PS4 port of Eden this project
+  started from
 - [Eden](https://git.eden-emu.dev/eden-emu/eden), and [yuzu](https://github.com/yuzu-mirror/yuzu)
   before it: the emulator itself
 - [DolphinPS4](https://github.com/iHaiDeeZ/DolphinPS4), whose PS4 runtime and Vulkan-on-PS4 work
@@ -114,8 +117,15 @@ Built on the work of:
 - [Mesa](https://mesa3d.org/) (RADV), [SDL](https://libsdl.org/), [dynarmic](https://github.com/lioncash/dynarmic)
 - [GoldHEN](https://github.com/GoldHEN/GoldHEN)
 
-Licensed under the **GNU General Public License v3.0 or later**. The emulator and DolphinPS4 keep
-their own licenses and copyright notices.
+Licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)). Eden, PS4
+Switch Emu and DolphinPS4 keep their own licenses and copyright notices.
+
+### Forking
+
+You're welcome to fork Omni-Station, change it and share your version, as the GPL allows. The one
+thing asked in return, as an additional term under section 7(b) of the GPL (see [NOTICE](NOTICE)):
+**keep the credit to Olusen_Bg**, with a link to this repository, in your README and in your app's
+about or credits screen if it has one.
 
 <sub>"Nintendo Switch" is a trademark of Nintendo, and "PlayStation" and "PS4" are trademarks of
 Sony Interactive Entertainment. Omni-Station is not affiliated with either.</sub>
