@@ -53,7 +53,7 @@ built for the TV.
 | **Saves** | Yes, plus a one-button backup |
 | **Updates and DLC** | Installable from the launcher |
 | **Launcher** | Game library with icons and play time, per-game settings, in-game Home menu, performance overlay |
-| **Language** | Only English. Other may come later on |
+| **Language** | English Only. Other may come later on |
 
 ## Performance
 
@@ -71,7 +71,7 @@ do a little better.
 | Zelda: Tears of the Kingdom | about 10 fps | 🔴 Boots and plays, very slow |
 
 The PS4's CPU cores are slow next to any modern PC, so heavy open-world games are held back by the CPU, most
-of the lag dosent come from it. Light 2D and older 3D games run best.
+of the lag dosent come from the GPU. Light 2D and older 3D games run best.
 
 ## What you'll need
 
