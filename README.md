@@ -1,1 +1,121 @@
+<p align="center">
+  <img src="docs/images/banner.png" width="100%" alt="Omni-Station: Nintendo Switch emulation for jailbroken PS4">
+</p>
 
+<!-- status:start -->
+<p align="center">
+  <img alt="status: unreleased" src="https://img.shields.io/badge/status-unreleased-f0883e?style=for-the-badge&labelColor=000000">
+  <img alt="1.0.0: in 22 days" src="https://img.shields.io/badge/1.0.0-in%2022%20days-58a6ff?style=for-the-badge&labelColor=000000">
+</p>
+<p align="center"><b>1.0.0 arrives on Christmas Eve, December 24, 2026.</b><br><sub>22 days to go. Watch the repository to be told when it is out.</sub></p>
+<!-- status:end -->
+
+<p align="center">
+  <img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-ffffff?style=flat-square&labelColor=000000">
+  <img alt="Platform: PS4 with GoldHEN" src="https://img.shields.io/badge/platform-PS4%20%C2%B7%20GoldHEN-ffffff?style=flat-square&labelColor=000000">
+  <img alt="Based on Eden" src="https://img.shields.io/badge/based%20on-Eden-ffffff?style=flat-square&labelColor=000000">
+</p>
+
+<p align="center">
+  <a href="#what-it-is">What it is</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#what-youll-need">What you'll need</a> ·
+  <a href="#faq">FAQ</a> ·
+  <a href="#credits-and-license">Credits</a>
+</p>
+
+## What it is
+
+**Omni-Station** is a Nintendo Switch emulator that runs **natively on a jailbroken PS4**. It
+installs as a `.pkg`, starts from the PS4 home screen and is played with a DualShock 4. No PC,
+no streaming: the games run on the PS4 itself.
+
+It is a port of the [Eden](https://git.eden-emu.dev/eden-emu/eden) emulator, with its own
+console launcher built for the TV.
+
+<p align="center">
+  <img src="docs/images/01-games.png" width="49%" alt="Game library as a grid">
+  <img src="docs/images/02b-games-row.png" width="49%" alt="Game library as one row, console style">
+</p>
+<p align="center">
+  <img src="docs/images/09-home-menu.png" width="49%" alt="In-game Home menu">
+  <img src="docs/images/12-overlay-detailed.png" width="49%" alt="Performance overlay">
+</p>
+<p align="center"><sub>Launcher screenshots with placeholder games.</sub></p>
+
+| | |
+|---|---|
+| **CPU** | ARM64 games recompiled to x86-64 by dynarmic, multi-core, with fastmem |
+| **Graphics** | Vulkan on the PS4's own GPU (Mesa RADV) |
+| **Audio** | Yes |
+| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion |
+| **Saves** | Yes, plus a one-button backup |
+| **Updates and DLC** | Installable from the launcher |
+| **Launcher** | Game library with icons and play time, per-game settings, in-game Home menu, performance overlay |
+
+## Performance
+
+Measured on a **base PS4 Slim**, the slowest PS4 there is (8 × 1.6 GHz Jaguar). A PS4 Pro should
+do a little better.
+
+| Game | Frame rate | |
+|---|---|---|
+| Pico Park | 57-60 fps | 🟢 Full speed |
+| Metroid Dread | 45-60 fps | 🟢 Plays well |
+| Mario Kart 8 Deluxe | 40-44 fps in races | 🟢 Plays well |
+| Mario + Rabbids Sparks of Hope | 27-30 fps | 🟡 Playable |
+| Boomerang Fu | about 30 fps | 🟡 Playable |
+| Super Mario Odyssey | 17 fps | 🟠 Slow |
+| Zelda: Tears of the Kingdom | about 10 fps | 🔴 Boots and plays, very slow |
+
+The PS4's CPU cores are slow next to a PC's, so heavy open-world games are held back by the CPU,
+not the GPU. Light 2D and older 3D games run best.
+
+## What you'll need
+
+- A **PS4 running [GoldHEN](https://github.com/GoldHEN/GoldHEN)**, with a way to copy files to it
+  (GoldHEN's FTP server is easiest).
+- A **modded Nintendo Switch you own**, to dump your **keys**, **firmware** and **games**
+  (`.nsp` / `.xci`) from it.
+
+> [!NOTE]
+> Omni-Station does not include and will never provide keys, firmware or games, and this project
+> does not support piracy. Requests for them will be closed.
+
+Full install and setup instructions arrive with the release.
+
+## FAQ
+
+**When does it come out?** On **Christmas Eve, December 24, 2026**. Watch this repository
+(**Watch → Custom → Releases**) to be told the moment it's out.
+
+**Where is the source code?** It is published with the release, under the GPL.
+
+**Does it work on PS5?** No. It is built for the PS4 and needs GoldHEN.
+
+**Is my game supported?** See the table above for what has been tested. After the release you can
+send a game report through this repository's issues.
+
+> [!IMPORTANT]
+> **Unofficial, and not Eden.** Omni-Station was made with AI assistance, which the Eden project
+> does not allow in its own codebase and community. It is not affiliated with or endorsed by the
+> Eden team, Nintendo or Sony. **Please don't report Omni-Station problems to Eden**; use this
+> repository's issues instead.
+
+## Credits and license
+
+Built on the work of:
+
+- [Eden](https://git.eden-emu.dev/eden-emu/eden), and [yuzu](https://github.com/yuzu-mirror/yuzu)
+  before it: the emulator itself
+- [DolphinPS4](https://github.com/iHaiDeeZ/DolphinPS4), whose PS4 runtime and Vulkan-on-PS4 work
+  made this port possible
+- [OpenOrbis](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain), the PS4 toolchain
+- [Mesa](https://mesa3d.org/) (RADV), [SDL](https://libsdl.org/), [dynarmic](https://github.com/lioncash/dynarmic)
+- [GoldHEN](https://github.com/GoldHEN/GoldHEN)
+
+Licensed under the **GNU General Public License v3.0 or later**. The emulator and DolphinPS4 keep
+their own licenses and copyright notices.
+
+<sub>"Nintendo Switch" is a trademark of Nintendo, and "PlayStation" and "PS4" are trademarks of
+Sony Interactive Entertainment. Omni-Station is not affiliated with either.</sub>

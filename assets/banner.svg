@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <radialGradient id="bg" cx="30%" cy="35%" r="90%"><stop offset="0" stop-color="#202020"/><stop offset="0.55" stop-color="#0b0b0b"/><stop offset="1" stop-color="#000000"/></radialGradient>
+    <radialGradient id="tile" cx="50%" cy="30%" r="80%"><stop offset="0" stop-color="#262626"/><stop offset="1" stop-color="#0a0a0a"/></radialGradient>
+    <linearGradient id="line" x1="0" x2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0"/><stop offset="0.5" stop-color="#ffffff" stop-opacity="0.18"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect x="0" y="600" width="1280" height="1" fill="url(#line)"/>
+  <!-- logo tile -->
+  <g transform="translate(96 150) scale(0.664)">
+    <rect width="512" height="512" rx="112" fill="url(#tile)" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+    <g transform="translate(0 -26)">
+      <path d="M184 110 H232 A16 16 0 0 1 248 126 V386 A16 16 0 0 1 232 402 H184 A62 62 0 0 1 122 340 V172 A62 62 0 0 1 184 110 Z" fill="#FFFFFF"/>
+      <circle cx="186" cy="190" r="34" fill="#000000"/><circle cx="186" cy="190" r="15" fill="#FFFFFF"/>
+    </g>
+    <g transform="translate(0 26)">
+      <path d="M280 110 H328 A62 62 0 0 1 390 172 V340 A62 62 0 0 1 328 402 H280 A16 16 0 0 1 264 386 V126 A16 16 0 0 1 280 110 Z" fill="#FFFFFF"/>
+      <circle cx="326" cy="296" r="13" fill="#000000"/><circle cx="326" cy="348" r="13" fill="#000000"/>
+      <circle cx="300" cy="322" r="13" fill="#000000"/><circle cx="352" cy="322" r="13" fill="#000000"/>
+    </g>
+  </g>
+  <g font-family="Noto Sans, DejaVu Sans, sans-serif">
+    <text x="500" y="300" font-size="92" font-weight="800" fill="#ffffff" letter-spacing="-2">Omni-Station</text>
+    <text x="504" y="358" font-size="30" fill="#a3a3a3">Nintendo Switch emulation for jailbroken PS4</text>
+    <rect x="504" y="400" width="188" height="44" rx="22" fill="#ffffff"/>
+    <text x="598" y="429" font-size="18" font-weight="700" fill="#000000" text-anchor="middle" letter-spacing="2">PS4 · GOLDHEN</text>
+    <text x="712" y="429" font-size="20" fill="#737373">Unofficial · based on Eden · GPL-3.0</text>
+  </g>
+</svg>
