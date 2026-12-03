@@ -27,7 +27,7 @@
 ## What it is
 
 **Omni-Station** is a Nintendo Switch 1 emulator that runs **natively on a jailbroken PS4 ONLY**. It
-installs as a `.pkg` and is played with a DualShock 4, joycon compatibility might later be added. No PC,
+installs as a `.pkg` and is played with a DualShock 4, Joy-Con compatibility might be added later. No PC,
 no streaming: the games run on the PS4 itself.
 
 It is based on [PS4 Switch Emu](https://github.com/ps4-switch-emu/ps4-switch-emu), a PS4 port
@@ -49,11 +49,11 @@ built for the TV.
 | **CPU** | ARM64 games recompiled to x86-64 by dynarmic, multi-core, with fastmem |
 | **Graphics** | Vulkan on the PS4's own GPU (Mesa RADV) |
 | **Audio** | Yes |
-| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion. Joycons may be added later|
+| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion. Joy-Cons may be added later |
 | **Saves** | Yes, plus a one-button backup |
 | **Updates and DLC** | Installable from the launcher |
 | **Launcher** | Game library with icons and play time, per-game settings, in-game Home menu, performance overlay |
-| **Language** | English Only. Other may come later on |
+| **Language** | English only. Other languages may come later |
 
 ## Performance
 
@@ -70,8 +70,8 @@ do a little better.
 | Super Mario Odyssey | 17 fps | 🟠 Slow |
 | Zelda: Tears of the Kingdom | about 10 fps | 🔴 Boots and plays, very slow |
 
-The PS4's CPU cores are slow next to any modern PC, so heavy open-world games are held back by the CPU, most
-of the lag dosent come from the GPU. Light 2D and older 3D games run best.
+The PS4's CPU cores are slow next to any modern PC, so heavy open-world games are held back by the CPU; most
+of the lag doesn't come from the GPU. Light 2D and older 3D games run best.
 
 ## What you'll need
 
@@ -82,7 +82,7 @@ of the lag dosent come from the GPU. Light 2D and older 3D games run best.
 
 > [!NOTE]
 > Omni-Station does not include and will never provide keys, firmware or games, and this project
-> does not support piracy. Requests for them will be closed, this is important to understand.
+> does not support piracy. Requests for them will be closed.
 
 Full install and setup instructions arrive with the release.
 
@@ -92,15 +92,15 @@ Full install and setup instructions arrive with the release.
 (**Watch → Custom → Releases**) to be told the moment it's out. It will be released like a
 Christmas present.
 
-**Where is the source code?** It is published with the release, under GPL License.
+**Where is the source code?** It is published with the release, under the GPL.
 
 **Does it work on PS5?** No. It is built for the PS4 and needs GoldHEN. Support for PS5 is still not planned.
 
 **Is my game supported?** See the table above for what has been tested. After the release you can
-send a game report through this repository's issues or in the [Discord Server](https://discord.gg/Dd9ZcEmBw)**.
+send a game report through this repository's issues or in the [Discord Server](https://discord.gg/Dd9ZcEmBw).
 
 > [!IMPORTANT]
-> **Unofficial, and not Eden.** Omni-Station was made with the help of an AI assistant called CLAUDE, which the Eden project
+> **Unofficial, and not Eden.** Omni-Station was made with the help of an AI assistant called Claude, which the Eden project
 > does not allow in its own codebase and community. It's not affiliated with or endorsed by the
 > Eden team, Nintendo or Sony. **Please don't report Omni-Station problems to Eden**; use this
 > repository's issues instead. While this was made with an AI assistant, a project workflow was
@@ -130,5 +130,5 @@ thing asked in return for the fork is an additional term under section 7(b) of t
 **keep the credit to Olusen_Bg**, with a link to this repository, in your README and in your app's
 about or credits screen if it has one.
 
-<sub>"Nintendo Switch" and "Switch 1" is a trademark of Nintendo and "PlayStation", "PS4" and "PS5" are trademarks of
+<sub>"Nintendo Switch" is a trademark of Nintendo, and "PlayStation", "PS4" and "PS5" are trademarks of
 Sony Interactive Entertainment. Omni-Station is not affiliated with either.</sub>
