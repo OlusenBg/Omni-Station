@@ -26,8 +26,8 @@
 
 ## What it is
 
-**Omni-Station** is a Nintendo Switch emulator that runs **natively on a jailbroken PS4**. It
-installs as a `.pkg`, starts from the PS4 home screen and is played with a DualShock 4. No PC,
+**Omni-Station** is a Nintendo Switch 1 emulator that runs **natively on a jailbroken PS4 ONLY**. It
+installs as a `.pkg` and is played with a DualShock 4, joycon compatibility might later be added. No PC,
 no streaming: the games run on the PS4 itself.
 
 It is based on [PS4 Switch Emu](https://github.com/ps4-switch-emu/ps4-switch-emu), a PS4 port
@@ -49,10 +49,11 @@ built for the TV.
 | **CPU** | ARM64 games recompiled to x86-64 by dynarmic, multi-core, with fastmem |
 | **Graphics** | Vulkan on the PS4's own GPU (Mesa RADV) |
 | **Audio** | Yes |
-| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion |
+| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion. Joycons may be added later|
 | **Saves** | Yes, plus a one-button backup |
 | **Updates and DLC** | Installable from the launcher |
 | **Launcher** | Game library with icons and play time, per-game settings, in-game Home menu, performance overlay |
+| **Language** | Only English. Other may come later on |
 
 ## Performance
 
@@ -69,43 +70,45 @@ do a little better.
 | Super Mario Odyssey | 17 fps | 🟠 Slow |
 | Zelda: Tears of the Kingdom | about 10 fps | 🔴 Boots and plays, very slow |
 
-The PS4's CPU cores are slow next to a PC's, so heavy open-world games are held back by the CPU,
-not the GPU. Light 2D and older 3D games run best.
+The PS4's CPU cores are slow next to any modern PC, so heavy open-world games are held back by the CPU, most
+of the lag dosent come from it. Light 2D and older 3D games run best.
 
 ## What you'll need
 
-- A **PS4 running [GoldHEN](https://github.com/GoldHEN/GoldHEN)**, with a way to copy files to it
-  (GoldHEN's FTP server is easiest).
+- A **PS4 running [GoldHEN](https://github.com/GoldHEN/GoldHEN)** with a way to copy files to it
+  (GoldHEN's FTP server is easiest) for fast transfer.
 - A **modded Nintendo Switch you own**, to dump your **keys**, **firmware** and **games**
   (`.nsp` / `.xci`) from it.
 
 > [!NOTE]
 > Omni-Station does not include and will never provide keys, firmware or games, and this project
-> does not support piracy. Requests for them will be closed.
+> does not support piracy. Requests for them will be closed, this is important to understand.
 
 Full install and setup instructions arrive with the release.
 
 ## FAQ
 
 **When does it come out?** On **Christmas Eve, December 24, 2026**. Watch this repository
-(**Watch → Custom → Releases**) to be told the moment it's out.
+(**Watch → Custom → Releases**) to be told the moment it's out. It will be released like a
+Christmas present.
 
-**Where is the source code?** It is published with the release, under the GPL.
+**Where is the source code?** It is published with the release, under GPL License.
 
-**Does it work on PS5?** No. It is built for the PS4 and needs GoldHEN.
+**Does it work on PS5?** No. It is built for the PS4 and needs GoldHEN. Support for PS5 is still not planned.
 
 **Is my game supported?** See the table above for what has been tested. After the release you can
-send a game report through this repository's issues.
+send a game report through this repository's issues or in the [Discord Server](https://discord.gg/Dd9ZcEmBw)**.
 
 > [!IMPORTANT]
-> **Unofficial, and not Eden.** Omni-Station was made with AI assistance, which the Eden project
-> does not allow in its own codebase and community. It is not affiliated with or endorsed by the
+> **Unofficial, and not Eden.** Omni-Station was made with the help of an AI assistant called CLAUDE, which the Eden project
+> does not allow in its own codebase and community. It's not affiliated with or endorsed by the
 > Eden team, Nintendo or Sony. **Please don't report Omni-Station problems to Eden**; use this
-> repository's issues instead.
+> repository's issues instead. While this was made with an AI assistant, a project workflow was
+> made for Omni-Station to stay consistent and stable.
 
 ## Credits and license
 
-Omni-Station is made by **Olusen_Bg**, and built on the work of:
+Omni-Station is made and sustained by **Olusen_Bg**, and built on the work of:
 
 - [PS4 Switch Emu](https://github.com/ps4-switch-emu/ps4-switch-emu), the PS4 port of Eden this project
   started from
@@ -122,10 +125,10 @@ Switch Emu and DolphinPS4 keep their own licenses and copyright notices.
 
 ### Forking
 
-You're welcome to fork Omni-Station, change it and share your version, as the GPL allows. The one
-thing asked in return, as an additional term under section 7(b) of the GPL (see [NOTICE](NOTICE)):
+You're welcome to fork Omni-Station, change it and share your version. The one
+thing asked in return for the fork is an additional term under section 7(b) of the GPL (see [NOTICE](NOTICE)):
 **keep the credit to Olusen_Bg**, with a link to this repository, in your README and in your app's
 about or credits screen if it has one.
 
-<sub>"Nintendo Switch" is a trademark of Nintendo, and "PlayStation" and "PS4" are trademarks of
+<sub>"Nintendo Switch" and "Switch 1" is a trademark of Nintendo and "PlayStation", "PS4" and "PS5" are trademarks of
 Sony Interactive Entertainment. Omni-Station is not affiliated with either.</sub>
