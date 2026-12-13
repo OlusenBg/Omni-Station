@@ -19,6 +19,7 @@
 <p align="center">
   <a href="#what-it-is">What it is</a> ·
   <a href="#performance">Performance</a> ·
+  <a href="#road-to-100">Road to 1.0.0</a> ·
   <a href="#what-youll-need">What you'll need</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="#credits-and-license">Credits</a>
@@ -27,7 +28,7 @@
 ## What it is
 
 **Omni-Station** is a Nintendo Switch 1 emulator that runs **natively on a jailbroken PS4 ONLY**. It
-installs as a `.pkg` and is played with a DualShock 4, Joy-Con compatibility might be added later. No PC,
+installs as a `.pkg` and is played with a DualShock 4 (Joy-Con support is being tested). No PC,
 no streaming: the games run on the PS4 itself.
 
 It is based on [PS4 Switch Emu](https://github.com/ps4-switch-emu/ps4-switch-emu), a PS4 port
@@ -49,7 +50,7 @@ built for the TV.
 | **CPU** | ARM64 games recompiled to x86-64 by dynarmic, multi-core, with fastmem |
 | **Graphics** | Vulkan on the PS4's own GPU (Mesa RADV) |
 | **Audio** | Yes |
-| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion. Joy-Cons may be added later |
+| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion. Joy-Con support is being tested |
 | **Saves** | Yes, plus a one-button backup |
 | **Updates and DLC** | Installable from the launcher |
 | **Launcher** | Game library with icons and play time, per-game settings, in-game Home menu, performance overlay |
@@ -63,7 +64,7 @@ do a little better.
 | Game | Frame rate | |
 |---|---|---|
 | Pico Park | 57-60 fps | 🟢 Full speed |
-| Metroid Dread | 45-60 fps | 🟢 Plays well |
+| Metroid Dread | 45-60 fps, 12-17 fps in the heaviest areas | 🟡 Plays well, slower in big areas |
 | Mario Kart 8 Deluxe | 40-44 fps in races | 🟢 Plays well |
 | Mario + Rabbids Sparks of Hope | 27-30 fps | 🟡 Playable |
 | Boomerang Fu | about 30 fps | 🟡 Playable |
@@ -72,6 +73,16 @@ do a little better.
 
 The PS4's CPU cores are slow next to any modern PC, so heavy open-world games are held back by the CPU; most
 of the lag doesn't come from the GPU. Light 2D and older 3D games run best.
+
+## Road to 1.0.0
+
+| Version | What it brings | |
+|---|---|---|
+| 0.8.0 | First tester version | ✅ Done |
+| 0.8.2 | New launcher look (with the old one still available), fewer crashes and freezes in long sessions, less memory used, fixed graphics going wrong when revisiting old areas | ✅ Done, with testers |
+| 0.8.3 | External storage support (keep your games on a USB drive), Joy-Con testing, PS4 Pro optimisation, bug hunting | 🔧 In progress |
+| 0.9.0 | Pre-release for supporters | ⏳ Around December 21 |
+| **1.0.0** | **Public release** | 🎄 **December 24** |
 
 ## What you'll need
 
