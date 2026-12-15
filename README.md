@@ -5,9 +5,9 @@
 <!-- status:start -->
 <p align="center">
   <img alt="status: unreleased" src="https://img.shields.io/badge/status-unreleased-f0883e?style=for-the-badge&labelColor=000000">
-  <img alt="1.0.0: in 10 days" src="https://img.shields.io/badge/1.0.0-in%2010%20days-58a6ff?style=for-the-badge&labelColor=000000">
+  <img alt="1.0.0: in 9 days" src="https://img.shields.io/badge/1.0.0-in%209%20days-58a6ff?style=for-the-badge&labelColor=000000">
 </p>
-<p align="center"><b>1.0.0 arrives on Christmas Eve, December 24, 2026.</b><br><sub>10 days to go. Watch the repository to be told when it is out.</sub></p>
+<p align="center"><b>1.0.0 arrives on Christmas Eve, December 24, 2026.</b><br><sub>9 days to go. Watch the repository to be told when it is out.</sub></p>
 <!-- status:end -->
 
 <p align="center">
