@@ -28,7 +28,7 @@
 ## What it is
 
 **Omni-Station** is a Nintendo Switch 1 emulator that runs **natively on a jailbroken PS4 ONLY**. It
-installs as a `.pkg` and is played with a DualShock 4 (Joy-Con support is being tested). No PC,
+installs as a `.pkg` and is played with a DualShock 4 (Joy-Con support is planned after 1.0). No PC,
 no streaming: the games run on the PS4 itself.
 
 It is based on [PS4 Switch Emu](https://github.com/ps4-switch-emu/ps4-switch-emu), a PS4 port
@@ -50,16 +50,17 @@ built for the TV.
 | **CPU** | ARM64 games recompiled to x86-64 by dynarmic, multi-core, with fastmem |
 | **Graphics** | Vulkan on the PS4's own GPU (Mesa RADV) |
 | **Audio** | Yes |
-| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion. Joy-Con support is being tested |
+| **Controllers** | One DualShock 4 per signed-in PS4 user, with rumble, light bar, touchpad and motion. Joy-Con support is planned after 1.0 |
 | **Saves** | Yes, plus a one-button backup |
+| **Storage** | Games on the PS4's internal drive or on a USB drive |
 | **Updates and DLC** | Installable from the launcher |
 | **Launcher** | Game library with icons and play time, per-game settings, in-game Home menu, performance overlay |
-| **Language** | English only. Other languages may come later |
+| **Language** | 16 languages from 0.9.0, picked on first start with a short setup (language, user name, files check) |
 
 ## Performance
 
-Measured on a **base PS4 Slim**, the slowest PS4 there is (8 × 1.6 GHz Jaguar). A PS4 Pro should
-do a little better.
+Measured on a **base PS4 Slim**, the slowest PS4 there is (8 × 1.6 GHz Jaguar). On a **PS4 Pro**,
+turn on **Boost Mode** (Settings → System): tester logs show about 30% more CPU speed with it.
 
 | Game | Frame rate | |
 |---|---|---|
@@ -68,7 +69,7 @@ do a little better.
 | Mario Kart 8 Deluxe | 40-44 fps in races | 🟢 Plays well |
 | Mario + Rabbids Sparks of Hope | 27-30 fps | 🟡 Playable |
 | Boomerang Fu | about 30 fps | 🟡 Playable |
-| Super Mario Odyssey | 17 fps | 🟠 Slow |
+| Super Mario Odyssey | 15-21 fps | 🟠 Slow |
 | Zelda: Tears of the Kingdom | about 10 fps | 🔴 Boots and plays, very slow |
 
 The PS4's CPU cores are slow next to any modern PC, so heavy open-world games are held back by the CPU; most
@@ -80,8 +81,8 @@ of the lag doesn't come from the GPU. Light 2D and older 3D games run best.
 |---|---|---|
 | 0.8.0 | First tester version | ✅ Done |
 | 0.8.2 | New launcher look (with the old one still available), fewer crashes and freezes in long sessions, less memory used, fixed graphics going wrong when revisiting old areas | ✅ Done, with testers |
-| 0.8.3 | External storage support (keep your games on a USB drive), Joy-Con testing, PS4 Pro optimisation, bug hunting | 🔧 In progress |
-| 0.9.0 | Pre-release for supporters | ⏳ Around December 21 |
+| 0.8.3 | Games on a USB drive, PS4 Pro detection, fix for Super Mario Odyssey running out of memory, clearer messages for broken game files | ✅ Done |
+| 0.9.0 | Pre-release for supporters: 16 languages, first-start setup, Super Mario 3D All-Stars game launching, small fixes | 🔧 In progress, around December 21 |
 | **1.0.0** | **Public release** | 🎄 **December 24** |
 
 ## What you'll need
