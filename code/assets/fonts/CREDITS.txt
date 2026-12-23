@@ -1,0 +1,20 @@
+Omni-Station launcher fonts (0.9.0)
+
+The launcher draws its text with these fonts: subsets and static weights made from the original
+variable fonts by tools/lang/build-fonts.py. All are licensed under the SIL Open Font License,
+Version 1.1 - the full text is in OFL-latin.txt and OFL-noto.txt in this folder.
+
+latin-*.ttf    Nunito 3.602 (weights 400 and 800)
+               Copyright 2014 The Nunito Project Authors (https://github.com/googlefonts/nunito)
+sc-*.ttf       Noto Sans SC 2.004 (Simplified Chinese; weights 400 and 700)
+jp-*.ttf       Noto Sans JP 2.004 (Japanese)
+kr-*.ttf       Noto Sans KR 2.004 (Korean)
+               (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+arabic-*.ttf   Noto Sans Arabic 2.012 (Arabic, Urdu)
+               Copyright 2022 The Noto Project Authors (https://github.com/notofonts/arabic)
+deva-*.ttf     Noto Sans Devanagari 2.007 (Hindi)
+               Copyright 2022 The Noto Project Authors (https://github.com/notofonts/devanagari)
+beng-*.ttf     Noto Sans Bengali 3.011 (Bengali)
+               Copyright 2025 The Noto Project Authors (https://github.com/notofonts/bengali)
+
+Text shaping: HarfBuzz 15.2.0 (MIT licence). Rasterizing: stb_truetype 1.28 (public domain / MIT).

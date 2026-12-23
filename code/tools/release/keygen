@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+# Creates the Omni-Station release key pair (once, on the release maker's PC):
+#   tools/release/keygen [key file]        (default ~/.omni-station/release-key.txt)
+# The key file holds the PRIVATE key: keep it on your PC and back it up somewhere safe (a USB stick
+# in a drawer). Never put it in the repository, never upload it, never send it to anyone. Lose it
+# and future updates can't be signed (every user would then need a new .pkg by hand).
+# It prints the PUBLIC key as a C array: paste it into kReleasePublicKey in
+# src/eden/externals/ps4sup/updater.cpp (see RELEASING.md).
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import omni_release as r  # noqa: E402
+
+path = sys.argv[1] if len(sys.argv) > 1 else r.KEY_FILE_DEFAULT
+if os.path.exists(path):
+    sys.exit(f"{path} already exists: not overwriting a release key (that would lock out every installed copy)")
+os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+secret = os.urandom(32)
+public = r.public_key(secret)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write("# Omni-Station release key - PRIVATE. Keep it secret, back it up, never commit it.\n")
+    f.write(f"secret {secret.hex()}\n")
+    f.write(f"public {public.hex()}\n")
+print(f"Private key written to {path} (only you can read it). Back it up now.")
+print()
+print("Public key for src/eden/externals/ps4sup/updater.cpp (kReleasePublicKey):")
+print(f"    {r.c_array(public[:16])},")
+print(f"    {r.c_array(public[16:])},")

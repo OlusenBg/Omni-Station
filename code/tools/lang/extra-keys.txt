@@ -1,0 +1,4 @@
+# Strings that reach the launcher from code outside ps4sup (0.9.0 agent Y): notices and the loading screen.
+This feature isn't available on PS4
+Miis need Switch firmware: see Setup check
+Nothing has happened for 30 seconds.\nIts logs are in /data/switch-emu/logs.

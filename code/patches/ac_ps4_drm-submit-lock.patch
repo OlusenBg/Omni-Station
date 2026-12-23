@@ -1,0 +1,199 @@
+--- a/port/mesa/ac_ps4_drm.c	2026-11-30 22:04:26.446282449 -0500
++++ b/port/mesa/ac_ps4_drm.c	2026-11-30 22:05:38.603824631 -0500
+@@ -496,6 +496,58 @@
+    ps4_log("radv/ps4: hang report written\n");
+ }
+ 
++/* ps4-switch-emu 0.3.0 (patches/ac_ps4_drm-submit-lock.patch): GPU-thread lock contention.
++ * Flag files in /data/switch-emu/, read once (the first submission), each logged:
++ *  - radv-submit-unlocked: don't hold dev->lock while sceGnmSubmitCommandBuffers (a system call)
++ *    runs. dev->lock also guards every sync object, so the GPU thread's
++ *    vkGetSemaphoreCounterValue and the fence thread's vkWaitSemaphores queued behind each
++ *    submission. Submissions keep their order through ps4_submit_lock (taken first).
++ *  - radv-submitdone-flip: sceGnmSubmitDone (another system call) after flips, and otherwise at
++ *    most every 16 ms, instead of after every submission.
++ *  - radv-wait-seq: sync object waits find the submission they need under the lock once, then
++ *    wait for its fence without the lock (instead of taking dev->lock 64 times in a busy loop and
++ *    once per wake-up). */
++static simple_mtx_t ps4_submit_lock = SIMPLE_MTX_INITIALIZER;
++static int ps4_opt_submit_unlocked = -1, ps4_opt_submitdone_flip = -1, ps4_opt_wait_seq = -1;
++
++static int
++ps4_flag_file(const char *name)
++{
++   char path[96];
++   snprintf(path, sizeof(path), "/data/switch-emu/%s", name);
++   FILE *f = fopen(path, "r");
++   if (f)
++      fclose(f);
++   return f != NULL;
++}
++
++static void
++ps4_read_opts(void)
++{
++   if (__atomic_load_n(&ps4_opt_wait_seq, __ATOMIC_ACQUIRE) >= 0)
++      return;
++   ps4_opt_submit_unlocked = ps4_flag_file("radv-submit-unlocked");
++   ps4_opt_submitdone_flip = ps4_flag_file("radv-submitdone-flip");
++   __atomic_store_n(&ps4_opt_wait_seq, ps4_flag_file("radv-wait-seq"), __ATOMIC_RELEASE);
++   ps4_log("radv/ps4: lock options: radv-submit-unlocked %s, radv-submitdone-flip %s, radv-wait-seq %s\n",
++           ps4_opt_submit_unlocked ? "ON" : "off", ps4_opt_submitdone_flip ? "ON" : "off",
++           ps4_opt_wait_seq ? "ON" : "off");
++}
++
++/* sceGnmSubmitDone after a submission (see radv-submitdone-flip). */
++static void
++ps4_submit_done(ac_drm_device *dev, bool flip)
++{
++   if (ps4_opt_submitdone_flip > 0 && !flip) {
++      static int64_t last;
++      const int64_t now = os_time_get_nano();
++      if (now - __atomic_load_n(&last, __ATOMIC_RELAXED) < 16000000ll)
++         return;
++      __atomic_store_n(&last, now, __ATOMIC_RELAXED);
++   }
++   dev->submit_done();
++}
++
+ /* Waits for the next GPU end-of-pipe interrupt (any submission's fence write), at most 1 ms. */
+ static void
+ ps4_sleep(ac_drm_device *dev)
+@@ -2101,6 +2153,10 @@
+       simple_mtx_unlock(&dev->lock);
+    }
+ 
++   ps4_read_opts();
++   const bool unlocked = ps4_opt_submit_unlocked > 0;
++   if (unlocked)
++      simple_mtx_lock(&ps4_submit_lock);
+    simple_mtx_lock(&dev->lock);
+    /* The fence IB slot for the next sequence number must be free (its previous user finished).
+     * Waited for before taking the number, so submissions reach the GPU in sequence order (the
+@@ -2165,8 +2221,12 @@
+       dcb_sizes[0] = (uint32_t)(t - ts_ib) * 4;
+       submit_ibs++;
+    }
++   if (unlocked)
++      simple_mtx_unlock(&dev->lock); /* ps4_submit_lock keeps the order */
+    int r = dev->submit(submit_ibs, dcb, dcb_sizes, ccb, ccb_sizes);
+-   dev->submit_done();
++   ps4_submit_done(dev, false);
++   if (unlocked)
++      simple_mtx_lock(&dev->lock);
+    if (seq <= 40 || seq % 1000 == 0)
+       ps4_log("radv/ps4: submit %llu: %u IBs (first %p, %u bytes) = %#x, GPU completed %llu, "
+               "%llu memory writes checked, %u disabled\n",
+@@ -2176,6 +2236,8 @@
+       ps4_log("radv/ps4: sceGnmSubmitCommandBuffers(%u IBs) = %#x\n", num_ibs + 1, r);
+       dev->last_seq--;
+       simple_mtx_unlock(&dev->lock);
++      if (unlocked)
++         simple_mtx_unlock(&ps4_submit_lock);
+       return -EINVAL;
+    }
+ 
+@@ -2194,6 +2256,8 @@
+       }
+    }
+    simple_mtx_unlock(&dev->lock);
++   if (unlocked)
++      simple_mtx_unlock(&ps4_submit_lock);
+    *seq_no = seq;
+    return 0;
+ }
+@@ -2211,6 +2275,10 @@
+    enum { FLIP_IB_DW = 128 };
+    STATIC_ASSERT(ARRAY_SIZE(dev->flip_seq) * FLIP_IB_DW * 4 <= PS4_PAGE);
+ 
++   ps4_read_opts();
++   const bool unlocked = ps4_opt_submit_unlocked > 0;
++   if (unlocked)
++      simple_mtx_lock(&ps4_submit_lock);
+    simple_mtx_lock(&dev->lock);
+    const unsigned slot = dev->flip_count % ARRAY_SIZE(dev->flip_seq);
+    /* The slot's previous flip IB, and the fence IB slot for the next sequence number, must be
+@@ -2239,8 +2307,12 @@
+    uint32_t dcb_size[1] = {(uint32_t)(cs - ib) * 4};
+    void *ccb[1] = {NULL};
+    uint32_t ccb_size[1] = {0};
++   if (unlocked)
++      simple_mtx_unlock(&dev->lock);
+    const int r = dev->submit_and_flip(1, dcb, dcb_size, ccb, ccb_size, video, buffer, mode, arg);
+-   dev->submit_done();
++   ps4_submit_done(dev, true);
++   if (unlocked)
++      simple_mtx_lock(&dev->lock);
+    if (r) {
+       dev->last_seq--;
+       static unsigned logged;
+@@ -2257,6 +2329,8 @@
+       ps4_run_deferred(dev);
+    }
+    simple_mtx_unlock(&dev->lock);
++   if (unlocked)
++      simple_mtx_unlock(&ps4_submit_lock);
+    return r;
+ }
+ 
+@@ -2398,8 +2472,13 @@
+    const bool for_submit = flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE);
+    unsigned spins = 0;
+    int64_t wait_start = 0;
++   ps4_read_opts();
++   const bool wait_seq = ps4_opt_wait_seq > 0 && !available;
+    for (;;) {
+       unsigned done = 0, first_done = ~0u;
++      /* radv-wait-seq: the submission whose completion would satisfy the wait (0 = unknown). */
++      uint64_t target = 0;
++      bool target_known = true;
+       simple_mtx_lock(&dev->lock);
+       for (unsigned i = 0; i < count; i++) {
+          struct ps4_syncobj *s = ps4_syncobj(dev, handles[i]);
+@@ -2432,9 +2511,26 @@
+             done++;
+             if (first_done == ~0u)
+                first_done = i;
++         } else if (wait_seq) {
++            uint64_t need = 0;
++            if (points && points[i]) {
++               for (unsigned j = 0; j < s->num_points; j++)
++                  if (s->points[j].point >= points[i] && (!need || s->points[j].seq < need))
++                     need = s->points[j].seq;
++            } else if (s->num_points) {
++               need = s->points[s->num_points - 1].seq;
++            }
++            if (!need)
++               target_known = false; /* not submitted yet */
++            else if (all)
++               target = MAX2(target, need);
++            else
++               target = target ? MIN2(target, need) : need;
+          }
+       }
+       simple_mtx_unlock(&dev->lock);
++      if (!wait_seq || (all && !target_known))
++         target = 0;
+       if (all ? done == count : done > 0) {
+          if (first)
+             *first = first_done == ~0u ? 0 : first_done;
+@@ -2450,6 +2546,19 @@
+          wait_start = os_time_get_nano();
+       else if (os_time_get_nano() - wait_start > 2000000000ll && ps4_completed(dev) < dev->last_seq)
+          ps4_report_hang(dev, ps4_completed(dev) + 1);
++      if (target) {
++         /* Wait for that submission's fence without the lock, then check again under it. */
++         while (ps4_completed(dev) < target) {
++            const int64_t now = os_time_get_nano();
++            if (abs_timeout != INT64_MAX && now >= abs_timeout)
++               break; /* the check above reports the timeout */
++            if (now - wait_start > 2000000000ll && ps4_completed(dev) < dev->last_seq)
++               ps4_report_hang(dev, ps4_completed(dev) + 1);
++            if (++spins > 64)
++               ps4_sleep(dev);
++         }
++         continue;
++      }
+       if (++spins > 64)
+          ps4_sleep(dev);
+    }

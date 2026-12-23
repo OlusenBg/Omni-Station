@@ -82,8 +82,8 @@ of the lag doesn't come from the GPU. Light 2D and older 3D games run best.
 | 0.8.0 | First tester version | ✅ Done |
 | 0.8.2 | New launcher look (with the old one still available), fewer crashes and freezes in long sessions, less memory used, fixed graphics going wrong when revisiting old areas | ✅ Done, with testers |
 | 0.8.3 | Games on a USB drive, PS4 Pro detection, fix for Super Mario Odyssey running out of memory, clearer messages for broken game files | ✅ Done |
-| 0.9.0 | Pre-release for supporters: 16 languages, first-start setup, Super Mario 3D All-Stars game launching, small fixes | 🔧 In progress, around December 21 |
-| **1.0.0** | **Public release** | 🎄 **December 24** |
+| 0.9.0 | Pre-release for supporters: 16 languages, first-start setup, Super Mario 3D All-Stars game launching, small fixes | ✅ Done |
+| **1.0.0** | **Public release** | ✅ **Done** |
 
 ## What you'll need
 
@@ -104,7 +104,7 @@ Full install and setup instructions arrive with the release.
 (**Watch → Custom → Releases**) to be told the moment it's out. It will be released like a
 Christmas present.
 
-**Where is the source code?** It is published with the release, under the GPL.
+**Where is the source code?** In the [`code/`](code/) folder of this repository, and as a zip attached to every release, under the GPL-3.0-or-later.
 
 **Does it work on PS5?** No. It is built for the PS4 and needs GoldHEN. Support for PS5 is still not planned.
 
@@ -131,6 +131,8 @@ Omni-Station is made and sustained by **Olusen_Bg**, and built on the work of:
 - [OpenOrbis](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain), the PS4 toolchain
 - [Mesa](https://mesa3d.org/) (RADV), [SDL](https://libsdl.org/), [dynarmic](https://github.com/lioncash/dynarmic)
 - [GoldHEN](https://github.com/GoldHEN/GoldHEN)
+
+Thanks to **adeena**, **him**, **ASH** and **TOREX** on Discord for helping test the pre-released versions.
 
 Licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)). Eden, PS4
 Switch Emu and DolphinPS4 keep their own licenses and copyright notices.

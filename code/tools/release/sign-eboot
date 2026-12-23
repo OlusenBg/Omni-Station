@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+# Signs a release's eboot.bin for the in-app updater:
+#   tools/release/sign-eboot <version> [eboot.bin] [key file]
+#     version   the release's version, M.m.p (the GitHub tag is v<version>)
+#     eboot.bin default out/eboot.bin (scripts/package-eden.sh writes it next to the .pkg)
+#     key file  default ~/.omni-station/release-key.txt (tools/release/keygen)
+# Writes <eboot.bin>.sig next to it: upload BOTH files to the GitHub release as assets named
+# exactly "eboot.bin" and "eboot.bin.sig". Checks its own signature before it finishes.
+#   tools/release/sign-eboot --verify <public key hex> <eboot.bin> [sig]   checks a pair instead.
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import omni_release as r  # noqa: E402
+
+args = sys.argv[1:]
+if args[:1] == ["--verify"]:
+    if len(args) < 3:
+        sys.exit(__doc__ or "usage: sign-eboot --verify <public key hex> <eboot.bin> [sig]")
+    public = bytes.fromhex(args[1])
+    eboot = args[2]
+    sig_path = args[3] if len(args) > 3 else eboot + ".sig"
+    fields = r.parse_sig(open(sig_path).read())
+    digest = r.file_sha256(eboot)
+    ok = (
+        fields.get("sha256") == digest.hex()
+        and fields.get("size") == str(os.path.getsize(eboot))
+        and r.verify(public, r.signed_message(digest, fields.get("version", "")), bytes.fromhex(fields.get("ed25519", "")))
+    )
+    print("signature OK" if ok else "signature BAD")
+    sys.exit(0 if ok else 1)
+
+if not args:
+    sys.exit("usage: sign-eboot <version> [eboot.bin] [key file]")
+version = args[0].lstrip("v")
+if not r.VERSION_RE.match(version):
+    sys.exit(f"version must be M.m.p (e.g. 1.0.1), not {args[0]}")
+eboot = args[1] if len(args) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "out", "eboot.bin")
+key = args[2] if len(args) > 2 else r.KEY_FILE_DEFAULT
+with open(eboot, "rb") as f:
+    if f.read(4) != b"\x4f\x15\x3d\x1d":
+        sys.exit(f"{eboot} is not a fake-signed SELF (create-fself output): use out/eboot.bin from scripts/package-eden.sh")
+secret = r.read_key(key)
+public = r.public_key(secret)
+digest = r.file_sha256(eboot)
+size = os.path.getsize(eboot)
+signature = r.sign(secret, r.signed_message(digest, version))
+if not r.verify(public, r.signed_message(digest, version), signature):
+    sys.exit("internal error: the new signature does not verify")
+out = eboot + ".sig"
+with open(out, "w") as f:
+    f.write(r.sig_text(version, size, digest, signature))
+print(f"{out}: version {version}, {size} bytes, sha256 {digest.hex()}")
+print(f"public key {public.hex()} (must match kReleasePublicKey in updater.cpp)")

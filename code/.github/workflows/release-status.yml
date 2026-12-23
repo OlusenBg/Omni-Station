@@ -1,0 +1,28 @@
+name: Release status
+
+# Keeps the Released / Unreleased status and the countdown in README.md current.
+on:
+  schedule:
+    - cron: "5 0 * * *"   # every day at 00:05 UTC
+  workflow_dispatch:       # or run it by hand from the Actions tab
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the status block
+        run: python3 tools/release-status.py
+      - name: Commit if it changed
+        run: |
+          if git diff --quiet README.md; then
+            echo "Nothing to change."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898499+github-actions[bot]@users.noreply.github.com"
+          git commit -m "README: update release status" README.md
+          git push
