@@ -4,10 +4,10 @@
 
 <!-- status:start -->
 <p align="center">
-  <img alt="status: unreleased" src="https://img.shields.io/badge/status-unreleased-f0883e?style=for-the-badge&labelColor=000000">
-  <img alt="1.0.0: in 1 day" src="https://img.shields.io/badge/1.0.0-in%201%20day-58a6ff?style=for-the-badge&labelColor=000000">
+  <img alt="status: released" src="https://img.shields.io/badge/status-released-3fb950?style=for-the-badge&labelColor=000000">
+  <img alt="1.0.0: out today" src="https://img.shields.io/badge/1.0.0-out%20today-e5484d?style=for-the-badge&labelColor=000000">
 </p>
-<p align="center"><b>1.0.0 arrives on Christmas Eve, December 24, 2026.</b><br><sub>Tomorrow! Watch the repository to be told when it is out.</sub></p>
+<p align="center"><b>1.0.0 is out. Merry Christmas!</b><br><sub>Get it from the <a href="../../releases/latest">Releases</a> page.</sub></p>
 <!-- status:end -->
 
 <p align="center">
