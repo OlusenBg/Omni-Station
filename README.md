@@ -169,7 +169,7 @@ thing asked in return is an additional term under section 7(b) of the GPL (see [
 about or credits screen if it has one.
 
 **Don't pose as Omni-Station.** A modified version must use a different name, be marked as different
-from the original and never be presented as official Omni-Station or Omni-Web, or pose as the official
+from the original and never be presented as official Omni-Station, or pose as the official
 [Discord server](https://discord.gg/Dd9ZcEmBw) or website (**omni-station.com**). These are terms under
 sections 7(c) and 7(e), see [NOTICE](NOTICE).
 
