@@ -169,8 +169,9 @@ thing asked in return is an additional term under section 7(b) of the GPL (see [
 about or credits screen if it has one.
 
 **Don't pose as Omni-Station.** A modified version must use a different name, be marked as different
-from the original and never be presented as official (terms under sections 7(c) and 7(e), see
-[NOTICE](NOTICE)).
+from the original and never be presented as official Omni-Station or Omni-Web, or pose as the official
+[Discord server](https://discord.gg/Dd9ZcEmBw) or website (**omni-station.com**). These are terms under
+sections 7(c) and 7(e), see [NOTICE](NOTICE).
 
 <sub>"Nintendo Switch" is a trademark of Nintendo, and "PlayStation", "PS4" and "PS5" are trademarks of
 Sony Interactive Entertainment. Omni-Station is not affiliated with either.</sub>
