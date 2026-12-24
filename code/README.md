@@ -4,10 +4,9 @@
 
 <!-- status:start -->
 <p align="center">
-  <img alt="status: unreleased" src="https://img.shields.io/badge/status-unreleased-f0883e?style=for-the-badge&labelColor=161b2e">
-  <img alt="1.0.0: in 22 days" src="https://img.shields.io/badge/1.0.0-in%2022%20days-58a6ff?style=for-the-badge&labelColor=161b2e">
+  <img alt="status: released" src="https://img.shields.io/badge/status-released-3fb950?style=for-the-badge&labelColor=161b2e">
 </p>
-<p align="center"><b>1.0.0 arrives on Christmas Eve, December 24, 2026.</b><br><sub>22 days to go. Watch the repository to be told when it is out.</sub></p>
+<p align="center"><b>1.0.0 is out.</b><br><sub>Get it from the <a href="../../releases/latest">Releases</a> page.</sub></p>
 <!-- status:end -->
 
 <p align="center">
@@ -60,11 +59,11 @@ do a little better.
 | Game | Frame rate | |
 |---|---|---|
 | Pico Park | 57-60 fps | 🟢 Full speed |
-| Metroid Dread | 45-60 fps | 🟢 Plays well |
+| Metroid Dread | 45-60 fps, 12-17 fps in the heaviest areas | 🟡 Plays well, slower in big areas |
 | Mario Kart 8 Deluxe | 40-44 fps in races | 🟢 Plays well |
 | Mario + Rabbids Sparks of Hope | 27-30 fps | 🟡 Playable |
 | Boomerang Fu | about 30 fps | 🟡 Playable |
-| Super Mario Odyssey | 17 fps | 🟠 Slow |
+| Super Mario Odyssey | 15-21 fps | 🟠 Slow |
 | Zelda: Tears of the Kingdom | about 10 fps | 🔴 Boots and plays, very slow |
 
 Light 2D and older 3D games run best. The PS4's CPU cores are slow compared with a PC's, so heavy
@@ -87,8 +86,8 @@ Homebrew `.nro` files run without keys or firmware.
 
 ## Installing
 
-1. Get the package `IV0000-SWEM00001_00-SWITCHEMU0000000.pkg`, either from the
-   [Releases](../../releases) page when one is published or by [building it](#building-from-source).
+1. Get the package: `OMNI-STATION-v<version>.pkg` from the [Releases](../../releases/latest) page, or
+   `IV0000-SWEM00001_00-SWITCHEMU0000000.pkg` by [building it](#building-from-source).
 2. Copy it to the PS4 (for example to `/data/pkg/`) and install it with GoldHEN's
    **Package Installer**.
 3. Start **Omni-Station** from the PS4 home screen. The first start creates its folder,

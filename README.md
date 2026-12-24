@@ -21,6 +21,7 @@
   <a href="#performance">Performance</a> ·
   <a href="#road-to-100">Road to 1.0.0</a> ·
   <a href="#what-youll-need">What you'll need</a> ·
+  <a href="#install-and-set-up">Install</a> ·
   <a href="#faq">FAQ</a> ·
   <a href="#credits-and-license">Credits</a>
 </p>
@@ -96,19 +97,42 @@ of the lag doesn't come from the GPU. Light 2D and older 3D games run best.
 > Omni-Station does not include and will never provide keys, firmware or games, and this project
 > does not support piracy. Requests for them will be closed.
 
-Full install and setup instructions arrive with the release.
+## Install and set up
+
+You need a PS4 running GoldHEN, a computer with an FTP program (for example
+[FileZilla](https://filezilla-project.org/)) on the same network, and keys, firmware and games
+**dumped from your own Switch**. Other sources aren't supported.
+
+1. Download `OMNI-STATION-v<version>.pkg` from the [latest release](../../releases/latest) and
+   install it with GoldHEN's **Package Installer**.
+2. Start **Omni-Station** once, so it creates its folders.
+3. Turn on GoldHEN's FTP server and find your PS4's IP address
+   (**Settings → System → System Information**).
+4. In your FTP program, connect to that address on port `2121`. A warning that the connection is
+   not encrypted is normal on your home network.
+5. Copy your files, extracted (not zipped), into `/data/switch-emu/`:
+
+   | Files | Folder |
+   |---|---|
+   | Games (`.nsp`, `.xci`) and homebrew (`.nro`) | `games/` |
+   | `prod.keys`, `title.keys` | `keys/` |
+   | Firmware `.nca` files, loose (no subfolder) | `nand/system/Contents/registered/` |
+   | Updates and DLC (`.nsp`) | `install/` |
+
+6. Restart Omni-Station. To install updates and DLC, press **Triangle** in the launcher (or use
+   **Settings → Tools → Install updates and DLC**).
+7. Check that **Settings → System** shows your keys and firmware were found.
 
 ## FAQ
 
-**When does it come out?** On **Christmas Eve, December 24, 2026**. Watch this repository
-(**Watch → Custom → Releases**) to be told the moment it's out. It will be released like a
-Christmas present.
+**Where do I get it?** From this repository's [Releases](../../releases/latest) page. 1.0.0 came out on
+December 24, 2026. The official domain is **omni-station.com** (site coming soon).
 
 **Where is the source code?** In the [`code/`](code/) folder of this repository, and as a zip attached to every release, under the GPL-3.0-or-later.
 
 **Does it work on PS5?** No. It is built for the PS4 and needs GoldHEN. Support for PS5 is still not planned.
 
-**Is my game supported?** See the table above for what has been tested. After the release you can
+**Is my game supported?** See the table above for what has been tested. You can
 send a game report through this repository's issues or in the [Discord Server](https://discord.gg/Dd9ZcEmBw).
 
 > [!IMPORTANT]
