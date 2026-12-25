@@ -1,0 +1,25 @@
+RUNTIME LAYOUT NOTES - read before changing the memory setup. Keep with this folder.
+
+Order matters here: bring up memory before the threads that use it.
+Map the guest backing first, then the views on top of it.
+New reservations go after the existing ones, never between them.
+Initialise the trace file early so a failed start leaves a record.
+Stack sizes for helper threads should be checked after any change.
+Teardown runs in the reverse order of setup.
+Alignment is 16 KiB at minimum for direct memory on this console.
+Treat a failed mapping as fatal and log the address and size.
+Ignore nothing returned by the kernel calls; check every result.
+Offsets written to logs are relative to the start of the image.
+Never assume a fresh allocation is zeroed.
+
+Before a release, start one game from a cold boot.
+Yield to the system menu must still work after the change.
+
+Only change one of these rules at a time.
+Leave a trace line for each new stage.
+Use the profiler before claiming a speed difference.
+Save the boot trace from the last good build for comparison.
+Every change here needs a run on a real console.
+Note the firmware and console model with each result.
+
+layout-ref: 50c612e29e76087e
