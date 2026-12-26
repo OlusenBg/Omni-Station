@@ -447,7 +447,9 @@ void EmitX64::Patch(const IR::LocationDescriptor& target_desc, CodePtr target_co
             EmitPatchJz(target_desc, target_code_ptr);
             break;
         case PatchKind::Jmp:
-            EmitPatchJmp(target_desc, target_code_ptr);
+            // 1.1.0 jit-nzcv-lookahead: a jmp site with a stub of its own block goes to that stub
+            // while unlinked (the stub stores NZCV from the host flags first). No stub: as before.
+            EmitPatchJmp(target_desc, target_code_ptr ? target_code_ptr : PatchSiteStub(site));
             break;
         case PatchKind::MovRcx:
             EmitPatchMovRcx(target_code_ptr);

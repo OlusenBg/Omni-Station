@@ -146,6 +146,11 @@ size_t PS4Kind(MemoryUsage usage) {
     }
 }
 
+/// PS4 1.1.0 staging-burst: size and most of the pooled buffers small uploads share while the
+/// stream buffer is busy (half a 16 MiB VMA block: never a dedicated allocation).
+constexpr size_t PS4_BURST_BYTES = 8_MiB;
+constexpr size_t PS4_MAX_BURST_BUFFERS = 8;
+
 /// PS4 staging-exact: buffers above this are sized to 1 MiB granularity, not a power of two.
 constexpr size_t PS4_EXACT_THRESHOLD = 16_MiB;
 
@@ -249,6 +254,12 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     VideoCommon::PS4Mem::vma_type_report = [](void* allocator, char* out, size_t size) {
         PS4VmaTypeReport(static_cast<VmaAllocator>(allocator), out, size);
     };
+    VideoCommon::PS4Mem::scheduler_tick = [](void* pool) -> u64 {
+        return static_cast<StagingBufferPool*>(pool)->scheduler.CurrentTick();
+    };
+    VideoCommon::PS4Mem::staging_restamp = [](void* pool, u64 old_tick) {
+        static_cast<StagingBufferPool*>(pool)->PS4RestampAfterFinish(old_tick);
+    };
 }
 
 StagingBufferPool::~StagingBufferPool() {
@@ -258,6 +269,8 @@ StagingBufferPool::~StagingBufferPool() {
         VideoCommon::PS4Mem::vma_stats = nullptr;
         VideoCommon::PS4Mem::vma_trim = nullptr;
         VideoCommon::PS4Mem::vma_type_report = nullptr;
+        VideoCommon::PS4Mem::scheduler_tick = nullptr;
+        VideoCommon::PS4Mem::staging_restamp = nullptr;
         VideoCommon::PS4Mem::vma_allocator = nullptr;
     }
     for (auto* cache : {&device_local_cache, &upload_cache, &download_cache}) {
@@ -268,9 +281,111 @@ StagingBufferPool::~StagingBufferPool() {
             }
         }
     }
+    VideoCommon::PS4Mem::counters.staging_bytes[1] -= burst_buffers.size() * PS4_BURST_BYTES;
+    VideoCommon::PS4Mem::counters.staging_count[1] -= burst_buffers.size();
+    VideoCommon::PS4Mem::staging_split.burst_live -= burst_buffers.size();
+}
+
+StagingBufferRef StagingBufferPool::GetBurstBuffer(size_t size) {
+    if (!VideoCommon::PS4Mem::GetFlags().staging_burst || size > PS4_BURST_BYTES) {
+        return GetStagingBuffer(size, MemoryUsage::Upload);
+    }
+    auto& stats = VideoCommon::PS4Mem::staging_split;
+    const u64 tick = scheduler.CurrentTick();
+    const auto hand_out = [&](BurstBuffer& burst, size_t offset) {
+        burst.used = offset + size;
+        burst.tick = tick;
+        burst.last_frame = frame_count;
+        stats.burst_served.fetch_add(1, std::memory_order_relaxed);
+        stats.burst_bytes.fetch_add(size, std::memory_order_relaxed);
+        return StagingBufferRef{
+            .buffer = *burst.buffer,
+            .device_address = burst.device_address,
+            .offset = static_cast<VkDeviceSize>(offset),
+            .mapped_span = burst.mapped_span.subspan(offset, size),
+            .usage{},
+            .log2_level{},
+            .index{},
+        };
+    };
+    if (burst_current < burst_buffers.size()) {
+        BurstBuffer& burst = burst_buffers[burst_current];
+        const size_t offset = Common::AlignUp(burst.used, MAX_ALIGNMENT);
+        if (offset + size <= PS4_BURST_BYTES) {
+            return hand_out(burst, offset);
+        }
+    }
+    // Another one the GPU is done with (every region of it is older than its tick).
+    for (size_t i = 0; i < burst_buffers.size(); ++i) {
+        if (i != burst_current && scheduler.IsFree(burst_buffers[i].tick)) {
+            burst_current = i;
+            return hand_out(burst_buffers[i], 0);
+        }
+    }
+    if (burst_buffers.size() >= PS4_MAX_BURST_BUFFERS) {
+        stats.burst_full.fetch_add(1, std::memory_order_relaxed);
+        return GetStagingBuffer(size, MemoryUsage::Upload);
+    }
+    VkBufferCreateInfo buffer_ci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .size = PS4_BURST_BYTES,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = 0,
+        .pQueueFamilyIndices = nullptr,
+    };
+    if (device.IsExtTransformFeedbackSupported()) {
+        buffer_ci.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT;
+    }
+    if (device.IsBufferDeviceAddressSupported()) {
+        buffer_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+    vk::Buffer buffer;
+    try {
+        buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::Upload);
+    } catch (const vk::Exception& exception) {
+        const VkResult r = exception.GetResult();
+        if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw;
+        }
+        // No 8 MiB: a small buffer of its own, as before (it may still fit somewhere).
+        stats.burst_full.fetch_add(1, std::memory_order_relaxed);
+        return GetStagingBuffer(size, MemoryUsage::Upload);
+    }
+    BurstBuffer& burst = burst_buffers.emplace_back();
+    burst.mapped_span = buffer.Mapped();
+    burst.device_address = device.IsBufferDeviceAddressSupported()
+                               ? device.GetLogical().GetBufferDeviceAddress(*buffer)
+                               : VkDeviceAddress{};
+    burst.buffer = std::move(buffer);
+    burst_current = burst_buffers.size() - 1;
+    VideoCommon::PS4Mem::counters.staging_bytes[1] += PS4_BURST_BYTES;
+    VideoCommon::PS4Mem::counters.staging_count[1] += 1;
+    stats.burst_created.fetch_add(1, std::memory_order_relaxed);
+    stats.burst_live.fetch_add(1, std::memory_order_relaxed);
+    return hand_out(burst, 0);
+}
+
+void StagingBufferPool::ReleaseFreeBurstBuffers(u64 idle_frames) {
+    const size_t before = burst_buffers.size();
+    std::erase_if(burst_buffers, [&](const BurstBuffer& burst) {
+        return frame_count - burst.last_frame >= idle_frames && scheduler.IsFree(burst.tick);
+    });
+    const size_t freed = before - burst_buffers.size();
+    if (freed != 0) {
+        burst_current = burst_buffers.size(); // start a new one (or a free one) on the next burst
+        VideoCommon::PS4Mem::counters.staging_bytes[1] -= freed * PS4_BURST_BYTES;
+        VideoCommon::PS4Mem::counters.staging_count[1] -= freed;
+        VideoCommon::PS4Mem::staging_split.burst_live -= freed;
+    }
 }
 
 StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
+    VideoCommon::PS4Mem::staging_split.NoteRequest(size); // 1.1.0: largest request, 5 s report
     if (!deferred && usage == MemoryUsage::Upload && size <= region_size) {
         return GetStreamBuffer(size);
     }
@@ -291,6 +406,10 @@ void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
 
 void StagingBufferPool::TickFrame() {
     current_delete_level = (current_delete_level + 1) % NUM_LEVELS;
+    ++frame_count;
+    if ((frame_count & 63) == 0) {
+        ReleaseFreeBurstBuffers(300); // 1.1.0 staging-burst: unused for ~10 s at 30 fps
+    }
 
     ReleaseCache(MemoryUsage::DeviceLocal);
     ReleaseCache(MemoryUsage::Upload);
@@ -311,6 +430,7 @@ void StagingBufferPool::TickFrame() {
 }
 
 void StagingBufferPool::ReleaseAllFree() {
+    ReleaseFreeBurstBuffers(0);
     for (size_t level = 0; level < NUM_LEVELS; ++level) {
         for (auto* cache : {&device_local_cache, &upload_cache, &download_cache}) {
             if ((*cache)[level].entries.empty()) {
@@ -326,11 +446,34 @@ void StagingBufferPool::ReleaseAllFree() {
     }
 }
 
+void StagingBufferPool::PS4RestampAfterFinish(u64 old_tick) {
+    const u64 new_tick = scheduler.CurrentTick();
+    for (auto* cache : {&device_local_cache, &upload_cache, &download_cache}) {
+        for (StagingBuffers& level : *cache) {
+            for (StagingBuffer& entry : level.entries) {
+                if (!entry.deferred && entry.tick >= old_tick && entry.tick < new_tick) {
+                    entry.tick = new_tick;
+                }
+            }
+        }
+    }
+    for (u64& tick : sync_ticks) {
+        if (tick >= old_tick && tick < new_tick) {
+            tick = new_tick;
+        }
+    }
+    for (BurstBuffer& burst : burst_buffers) { // 1.1.0 staging-burst: regions handed out count too
+        if (burst.tick >= old_tick && burst.tick < new_tick) {
+            burst.tick = new_tick;
+        }
+    }
+}
+
 StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
     if (AreRegionsActive(Region(free_iterator) + 1,
                          (std::min)(Region(iterator + size) + 1, NUM_SYNCS))) {
         // Avoid waiting for the previous usages to be free
-        return GetStagingBuffer(size, MemoryUsage::Upload);
+        return GetBurstBuffer(size);
     }
     const u64 current_tick = scheduler.CurrentTick();
     std::fill(sync_ticks.begin() + Region(used_iterator), sync_ticks.begin() + Region(iterator),
@@ -347,7 +490,7 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
 
         if (AreRegionsActive(0, Region(size) + 1)) {
             // Avoid waiting for the previous usages to be free
-            return GetStagingBuffer(size, MemoryUsage::Upload);
+            return GetBurstBuffer(size);
         }
     }
     const size_t offset = iterator;
@@ -465,6 +608,7 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         auto& c = VideoCommon::PS4Mem::counters;
         c.staging_bytes[PS4Kind(usage)] += alloc_size;
         c.staging_count[PS4Kind(usage)] += 1;
+        VideoCommon::PS4Mem::staging_split.created[PS4Kind(usage)].fetch_add(1, std::memory_order_relaxed);
         u64 largest = c.staging_largest.load(std::memory_order_relaxed);
         while (alloc_size > largest && !c.staging_largest.compare_exchange_weak(largest, alloc_size)) {
         }

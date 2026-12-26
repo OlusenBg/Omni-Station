@@ -102,6 +102,9 @@ A32EmitX64::A32EmitX64(BlockOfCode& code, A32::UserConfig conf, A32::Jit* jit_in
         ps4_per_site = !PS4Fastmem::Flag("jit-block-nofastmem");
         // 0.3.0 (agent N): opt-in.
         ps4_unmappable_block = ps4_per_site && PS4Fastmem::Flag("jit-unmappable-block");
+        // 1.1.0 (agent AU, ps4_fastmem_share.h): jit-base-mark (logged by the A64 emitter).
+        ps4_base_mark = ps4_per_site && PS4Fastmem::BaseMarkOn();
+        ps4_mark_cache = CodegenMarkCache();  // 1.1.0 (agent AV) jit-mark-cache (logged by the A64 emitter)
         if (ps4_xcore) {
             std::scoped_lock lk{PS4Fastmem::mutex};
             PS4Fastmem::EnableLogLocked(); // 0.6.0: a fixed ring unless jit-mark-ring-off
@@ -124,6 +127,7 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     }
 
     code.EnableWriting();
+    ps4_mark_cache_valid = false;  // 1.1.0 jit-mark-cache: marks are read again for every block
     new (&this->reg_alloc) RegAlloc([this] {
         std::bitset<32> gprs{any_gpr};
         if (conf.fastmem_pointer)
@@ -134,6 +138,7 @@ A32EmitX64::BlockDescriptor A32EmitX64::Emit(IR::Block& block) {
     }(), any_xmm);
     reg_alloc.scratch_into_free_registers = conf.HasOptimization(OptimizationFlag::HostRegisterLocality);
     reg_alloc.spill_into_free_registers = conf.HasOptimization(OptimizationFlag::HostRegisterLocality) && CodegenRegisterSpills();
+    reg_alloc.loc_hint = CodegenLocHint();  // 1.1.0 jit-loc-hint (compile time only)
 
     A32EmitContext ctx{conf, reg_alloc, block, shared_labels};
 

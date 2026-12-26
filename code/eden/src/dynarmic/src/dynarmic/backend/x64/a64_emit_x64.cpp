@@ -22,6 +22,7 @@
 #include <boost/container/static_vector.hpp>
 
 #include "dynarmic/backend/x64/a64_jitstate.h"
+#include "dynarmic/backend/x64/a64_nzcv_lookahead.h"
 #include "dynarmic/backend/x64/abi.h"
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/devirtualize.h"
@@ -47,6 +48,18 @@ extern "C" __attribute__((weak)) void ps4_boot_trace(const char* line); // exter
 namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
+
+#ifndef __OPENORBIS__
+static std::atomic<unsigned long long> g_ps4_ar_stats[3];
+extern "C" unsigned long long dynarmic_ps4_ar_stat(int which) {
+    return g_ps4_ar_stats[which].load(std::memory_order_relaxed);
+}
+#endif
+void A64EmitX64::PS4ArStatBump([[maybe_unused]] int which) {
+#ifndef __OPENORBIS__
+    g_ps4_ar_stats[which].fetch_add(1, std::memory_order_relaxed);
+#endif
+}
 
 A64EmitContext::A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc, IR::Block& block, boost::container::stable_vector<Xbyak::Label>& shared_labels)
     : EmitContext(reg_alloc, block, shared_labels)
@@ -92,6 +105,44 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 #endif
     }
 #endif
+    {
+        // 1.1.0 (agent AR): read both flags now (once per process) and log them once.
+        const bool lookahead = CodegenNzcvLookahead();
+        const bool ldp_walk = CodegenLdpWalk();
+        static std::atomic<bool> ar_logged{false};
+        if (!ar_logged.exchange(true)) {
+#ifdef __OPENORBIS__
+            if (ps4_boot_trace) {
+                ps4_boot_trace(lookahead ? "jit: 1.1.0 jit-nzcv-lookahead ON (default; off: jit-nzcv-lookahead-off): NZCV kept in the host flags at block ends whose successors set it first"
+                                         : "jit: 1.1.0 jit-nzcv-lookahead off (jit-nzcv-lookahead-off): NZCV stored at every block end");
+                ps4_boot_trace(ldp_walk ? "jit: 1.1.0 jit-ldp-walk ON (default; off: jit-ldp-walk-off): one page-table walk per ldp/stp pair in no-fastmem blocks"
+                                        : "jit: 1.1.0 jit-ldp-walk off (jit-ldp-walk-off): one page-table walk per access in no-fastmem blocks");
+            }
+#else
+            (void)lookahead;
+            (void)ldp_walk;
+#endif
+        }
+    }
+    {
+        // 1.1.0 (agent BA): read both flags now (once per process) and log them once.
+        const bool getset_wx = CodegenGetSetWX();
+        const bool follow_b = CodegenFollowB();
+        static std::atomic<bool> ba_logged{false};
+        if (!ba_logged.exchange(true)) {
+#ifdef __OPENORBIS__
+            if (ps4_boot_trace) {
+                ps4_boot_trace(getset_wx ? "jit: 1.1.0 jit-getset-wx ON (default; off: jit-getset-wx-off): X reads of a W register written in the same block use the written value"
+                                         : "jit: 1.1.0 jit-getset-wx off (jit-getset-wx-off): X reads after a W write reload the register");
+                ps4_boot_trace(follow_b ? "jit: 1.1.0 jit-follow-b ON (default; off: jit-follow-b-off): A64 blocks continue across unconditional b in the same page"
+                                        : "jit: 1.1.0 jit-follow-b off (jit-follow-b-off): every unconditional b ends the A64 block");
+            }
+#else
+            (void)getset_wx;
+            (void)follow_b;
+#endif
+        }
+    }
     GenMemory128Accessors();
     GenFastmemFallbacks();
     GenTerminalHandlers();
@@ -115,6 +166,34 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
             ps4_site_patch = false;
             ps4_xcore = false;
         }
+        // 1.1.0 (agent AU, ps4_fastmem_share.h): jit-base-mark (per-site mode) and jit-stale-fault
+        // (shared cache); both read once per process.
+        ps4_base_mark = ps4_per_site && PS4Fastmem::BaseMarkOn();
+        ps4_stale_fix = ps4_shared && PS4Fastmem::StaleFaultFixOn();
+        ps4_sp_pagetable = PS4Fastmem::SpPageTableOn();
+        ps4_mark_cache = CodegenMarkCache();  // 1.1.0 (agent AV) jit-mark-cache
+#ifdef __OPENORBIS__
+        {
+            static std::atomic<bool> au_logged{false};
+            if (!au_logged.exchange(true) && ps4_boot_trace) {
+                ps4_boot_trace(PS4Fastmem::BaseMarkOn()
+                                   ? "jit: 1.1.0 jit-base-mark ON (default; off: jit-base-mark-off): a fault on an unmappable 16K page marks the block's accesses off the same base at once"
+                                   : "jit: 1.1.0 jit-base-mark off (jit-base-mark-off): one mark per faulting access");
+                ps4_boot_trace(PS4Fastmem::StaleFaultFixOn()
+                                   ? "jit: 1.1.0 jit-stale-fault ON (default; off: jit-stale-fault-off): shared cache - faults in old block copies keep the current copy and send the core through the lookup"
+                                   : "jit: 1.1.0 jit-stale-fault off (jit-stale-fault-off): shared cache - every fault drops the current copy");
+                ps4_boot_trace(PS4Fastmem::SpPageTableOn()
+                                   ? "jit: 1.1.0 jit-sp-pagetable ON (default; off: jit-sp-pagetable-off): after 32768 unmappable-page faults at SP-based accesses, new code reaches the stack through the page table"
+                                   : "jit: 1.1.0 jit-sp-pagetable off (jit-sp-pagetable-off): stack accesses use fastmem until they fault");
+                ps4_boot_trace(CodegenMarkCache()
+                                   ? "jit: 1.1.0 jit-mark-cache ON (default; off: jit-mark-cache-off): fastmem marks read once per compiled block"
+                                   : "jit: 1.1.0 jit-mark-cache off (jit-mark-cache-off): fastmem marks looked up per access");
+                ps4_boot_trace(CodegenLocHint()
+                                   ? "jit: 1.1.0 jit-loc-hint ON (default; off: jit-loc-hint-off): register allocator remembers value locations"
+                                   : "jit: 1.1.0 jit-loc-hint off (jit-loc-hint-off): register allocator scans for every value");
+            }
+        }
+#endif
         if (ps4_xcore) {
             std::scoped_lock lk{PS4Fastmem::mutex};
             PS4Fastmem::EnableLogLocked(); // 0.6.0: a fixed ring unless jit-mark-ring-off
@@ -186,6 +265,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
     }
 
     code.EnableWriting();
+    ps4_mark_cache_valid = false;  // 1.1.0 jit-mark-cache: marks are read again for every block
     new (&this->reg_alloc) RegAlloc{[this] {
         std::bitset<32> gprs = any_gpr;
         if (conf.fastmem_pointer)
@@ -196,6 +276,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
     }(), any_xmm};
     reg_alloc.scratch_into_free_registers = conf.HasOptimization(OptimizationFlag::HostRegisterLocality);
     reg_alloc.spill_into_free_registers = conf.HasOptimization(OptimizationFlag::HostRegisterLocality) && CodegenRegisterSpills();
+    reg_alloc.loc_hint = CodegenLocHint();  // 1.1.0 jit-loc-hint (compile time only)
 
     A64EmitContext ctx{conf, reg_alloc, block, shared_labels};
 
@@ -253,8 +334,41 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block) noexcept {
 
     FoldFastmemAddresses(ctx);
 
+    // 1.1.0 (agent AR) jit-nzcv-lookahead / jit-ldp-walk: see a64_nzcv_lookahead.h, PS4EmitMemoryGroup.
+    const PS4NzcvPlan nzcv_plan = PS4PlanNzcvElision(block, ctx.IsSingleStep());
+    ctx.elided_nzcv_get = nzcv_plan.get;
+    PS4PlanMemoryGroups(ctx);
+
     for (auto& inst : block.instructions) {
         auto const opcode = inst.GetOpcode();
+        if (nzcv_plan.set) [[unlikely]] {
+            if (&inst == nzcv_plan.set) {  // the NZCV store: on the exit paths only (terminal)
+                ctx.reg_alloc.EndOfAllocScope();
+                continue;
+            }
+            if (&inst == nzcv_plan.get) {  // the capture: skipped (EmitAdd/EmitSub)
+                ctx.reg_alloc.ConsumeArgumentsOf(&inst);
+                ctx.reg_alloc.EndOfAllocScope();
+                continue;
+            }
+        }
+        if (!ps4_mem_groups.empty()) [[unlikely]] {
+            bool grouped = false;
+            for (const auto& group : ps4_mem_groups) {
+                for (size_t i = 0; i < group.count; i++) {
+                    if (group.members[i] != &inst)
+                        continue;
+                    grouped = true;
+                    if (i + 1 == group.count)  // the last access: all of them here
+                        PS4EmitMemoryGroup(ctx, group);
+                    // earlier ones: nothing yet (their arguments stay live until the last one)
+                }
+            }
+            if (grouped) {
+                ctx.reg_alloc.EndOfAllocScope();
+                continue;
+            }
+        }
         // Call the relevant Emit* member function.
         switch (opcode) {
 #define OPCODE(name, type, ...) case IR::Opcode::name: goto opcode_branch;
@@ -291,9 +405,19 @@ finish_this_inst:
         && !block.instructions.empty() && block.instructions.back().GetOpcode() == IR::Opcode::A64SetCheckBit;
     block_writes_fpcr = std::any_of(block.instructions.begin(), block.instructions.end(),
                                     [](const IR::Inst& i) { return i.GetOpcode() == IR::Opcode::A64SetFPCR; });
+    nzcv_elided = nzcv_plan.set != nullptr;
+    nzcv_elided_cmc = false;
+    ASSERT(!nzcv_elided || nzcv_in_host_flags);
+    if (nzcv_elided) {
+        ps4_nzcv_elided_blocks++;
+        PS4ArStatBump(0);
+    }
     EmitTerminal(block.terminal, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     nzcv_in_host_flags = false;
     check_bit_in_flags = false;
+    nzcv_elided = false;
+    nzcv_elided_cmc = false;
+    ps4_mem_groups.clear();
     code.int3();
     for (auto& deferred_emit : ctx.deferred_emits)
         deferred_emit();
@@ -306,15 +430,29 @@ finish_this_inst:
 
     const A64::LocationDescriptor descriptor{block.Location()};
     const A64::LocationDescriptor end_location{block.EndLocation()};
+    // 1.1.0 jit-follow-b: a block translated in pieces covers [span_begin, span_end) of guest code.
+    const u64 span_begin = block.GuestSpanEnd() != 0 ? block.GuestSpanBegin() : descriptor.PC();
+    const u64 span_end = block.GuestSpanEnd() != 0 ? block.GuestSpanEnd() : end_location.PC();
 
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
     if (ps4_ring) {
-        ps4_block_span[IR::LocationDescriptor{descriptor}] = {descriptor.PC(), end_location.PC()};
+        ps4_block_span[IR::LocationDescriptor{descriptor}] = {span_begin, span_end};
+        // jit-nzcv-lookahead: the guest code read at the link targets (code changes there drop it too)
+        if (nzcv_plan.set) {
+            auto& peek = ps4_block_peek[IR::LocationDescriptor{descriptor}];
+            peek = nzcv_plan.peek;
+            for (size_t i = nzcv_plan.peek_count; i < peek.size(); i++)
+                peek[i] = {0, 0};
+        } else if (!ps4_block_peek.empty()) {
+            ps4_block_peek.erase(IR::LocationDescriptor{descriptor});
+        }
     } else
 #endif
     {
-        const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
+        const auto range = boost::icl::discrete_interval<u64>::closed(span_begin, span_end - 1);
         block_ranges.AddRange(range, descriptor);
+        for (size_t i = 0; i < nzcv_plan.peek_count; i++) // jit-nzcv-lookahead (see above)
+            block_ranges.AddRange(boost::icl::discrete_interval<u64>::closed(nzcv_plan.peek[i].first, nzcv_plan.peek[i].second - 1), descriptor);
     }
 
     auto bdesc = RegisterBlock(descriptor, entrypoint, size);
@@ -330,6 +468,7 @@ void A64EmitX64::ClearCache() {
     fastmem_patch_info.clear();
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
     ps4_block_span.clear();
+    ps4_block_peek.clear();
 #endif
 }
 
@@ -342,6 +481,13 @@ void A64EmitX64::InvalidateCacheRanges(const boost::icl::interval_set<u64>& rang
             if (span.second > span.first && block_descriptors.count(location) != 0 &&
                 boost::icl::intersects(ranges, boost::icl::discrete_interval<u64>::closed(span.first, span.second - 1)))
                 locations.insert(location);
+        }
+        for (const auto& [location, peek] : ps4_block_peek) { // jit-nzcv-lookahead: code read at link targets
+            for (const auto& span : peek) {
+                if (span.second > span.first && block_descriptors.count(location) != 0 &&
+                    boost::icl::intersects(ranges, boost::icl::discrete_interval<u64>::closed(span.first, span.second - 1)))
+                    locations.insert(location);
+            }
         }
         InvalidateBasicBlocks(locations);
         return;
@@ -396,6 +542,9 @@ void A64EmitX64::PS4PruneCodeRange(CodePtr begin, CodePtr end) {
     });
     // Guest ranges of blocks that are gone (evicted now, or invalidated since the last eviction).
     boost::unordered::erase_if(ps4_block_span, [this](const auto& entry) {
+        return block_descriptors.count(entry.first) == 0;
+    });
+    boost::unordered::erase_if(ps4_block_peek, [this](const auto& entry) {
         return block_descriptors.count(entry.first) == 0;
     });
 }
@@ -917,6 +1066,139 @@ std::string A64EmitX64::LocationDescriptorToFriendlyName(const IR::LocationDescr
                        descriptor.FPCR().Value());
 }
 
+// 1.1.0 (agent AR) jit-nzcv-lookahead. Planned only when every way out of the block is accounted
+// for: the block ends with the add/sub whose NZCV it stores and nothing after it changes the host
+// flags (NzcvInHostFlagsAtBlockEnd), the terminal is LinkBlock/LinkBlockFast or an If of two of them,
+// with block linking, no cycle counting, no single step, no memory-abort halts (debugger), and every
+// link target sets all of NZCV before reading any (NzcvLookahead::DeadAt). Every path that then
+// leaves the JIT code - a halt at the link, a target that isn't linked (yet / any more) - stores NZCV
+// from the host flags first (PS4EmitElidedLink), so the dispatcher, the kernel's thread context, a
+// guest-code invalidation and anything else outside see exact flags. Only a linked jump straight
+// into the target block skips the store, and that block overwrites NZCV before anything can read it.
+A64EmitX64::PS4NzcvPlan A64EmitX64::PS4PlanNzcvElision(const IR::Block& block, bool is_single_step) {
+    PS4NzcvPlan plan;
+    if (!CodegenNzcvLookahead() || is_single_step || conf.enable_cycle_counting || conf.check_halt_on_memory_access ||
+        !conf.HasOptimization(OptimizationFlag::HostRegisterLocality) || !conf.HasOptimization(OptimizationFlag::BlockLinking))
+        return plan;
+    if (!NzcvInHostFlagsAtBlockEnd(block))
+        return plan;
+    const IR::Inst* set = nullptr;
+    for (auto it = block.instructions.rbegin(); it != block.instructions.rend(); ++it) {
+        if (it->GetOpcode() == IR::Opcode::A64SetNZCV) {
+            set = &*it;
+            break;
+        }
+    }
+    if (!set || set->GetArg(0).IsImmediate())
+        return plan;
+    const IR::Inst* const get = set->GetArg(0).GetInst();
+    if (get->GetOpcode() != IR::Opcode::GetNZCVFromOp || get->UseCount() != 1)
+        return plan;
+
+    std::array<IR::LocationDescriptor, 2> targets{IR::LocationDescriptor{0}, IR::LocationDescriptor{0}};
+    size_t n = 0;
+    const auto leaf = [&](const IR::Term::LeafTerminal& t) {
+        if (const auto x = std::get_if<IR::Term::LinkBlock>(&t)) {
+            targets[n++] = x->next;
+            return true;
+        }
+        if (const auto x = std::get_if<IR::Term::LinkBlockFast>(&t)) {
+            targets[n++] = x->next;
+            return true;
+        }
+        return false;
+    };
+    if (const auto x = std::get_if<IR::Term::LeafTerminal>(&block.terminal)) {
+        if (!leaf(*x))
+            return plan;
+    } else if (const auto x = std::get_if<IR::Term::If>(&block.terminal)) {
+        if (x->if_ == IR::Cond::AL || x->if_ == IR::Cond::NV) {
+            if (!leaf(x->then_))
+                return plan;
+        } else if (!leaf(x->then_) || !leaf(x->else_)) {
+            return plan;
+        }
+    } else {
+        return plan;
+    }
+
+    ps4_nzcv_lookahead_tries++;
+    PS4ArStatBump(1);
+    decltype(plan.peek) peek{};
+    size_t peek_count = 0;
+    for (size_t i = 0; i < n; i++) {
+        const A64::LocationDescriptor target{targets[i]};
+        if (target.SingleStepping())
+            return plan;
+        const u64 pc = target.PC();
+        // 1.1.0 jit-follow-b: the target block goes on across a plain `b` (same rule as the translator)
+        const auto r = NzcvLookahead::DeadAtFollowingB(pc, [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); }, true, CodegenFollowB());
+        if (!r.dead)
+            return plan;
+        for (size_t k = 0; k < r.span_count; k++)
+            peek[peek_count++] = r.spans[k];
+    }
+    plan.peek = peek;
+    plan.peek_count = peek_count;
+    plan.set = set;
+    plan.get = get;
+    return plan;
+}
+
+void A64EmitX64::PS4EmitNzcvMaterialize() {
+    // The capture EmitAdd/EmitSub would have done (xor eax,eax; lahf; seto al), from the live flags
+    // (mov/movzx keep them; the zeroing comes after the capture here).
+    if (nzcv_elided_cmc)
+        code.cmc();
+    code.lahf();
+    code.seto(code.al);
+    code.movzx(eax, ax);
+    code.mov(dword[code.ABI_JIT_PTR + offsetof(A64JitState, cpsr_nzcv)], eax);
+}
+
+void A64EmitX64::PS4EmitElidedLink(const IR::LocationDescriptor& next, bool halt_check) {
+    const u64 next_pc = A64::LocationDescriptor{next}.PC();
+    const auto exit_to_dispatcher = [&](bool force) {
+        PS4EmitNzcvMaterialize();
+        code.mov(rax, next_pc);
+        code.mov(qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
+        if (force)
+            code.ForceReturnFromRunCode();
+        else
+            code.ReturnFromRunCode();
+    };
+    if (halt_check) {
+        // The halt check without touching the flags: jrcxz is the one flag-free conditional jump.
+        Xbyak::Label go;
+        code.mov(ecx, dword[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
+        code.jrcxz(go);
+        exit_to_dispatcher(true);
+        code.L(go);
+    }
+    const auto target = GetBasicBlock(next);
+#if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
+    if (ps4_shared) {
+        // jmp rel32 (aligned) to the block, or to the stub after it (as LinkBlockFast's shared form)
+        PS4AlignPatchField(1, 4);
+        const CodePtr location = code.getCurr();
+        code.db(0xE9);
+        code.dd(0);
+        const CodePtr stub = code.getCurr();
+        exit_to_dispatcher(false);
+        AddPatchSite(next, PatchKind::Jmp, location, stub);
+        PS4WriteLinkRel32(location, 5, target ? target->entrypoint : stub);
+        return;
+    }
+#endif
+    // A 22-byte jmp site whose unlinked target is the stub right after it (EmitX64::Patch).
+    const CodePtr location = code.getCurr();
+    const CodePtr stub = static_cast<const u8*>(location) + 22;
+    AddPatchSite(next, PatchKind::Jmp, location, stub);
+    EmitPatchJmp(next, target ? target->entrypoint : stub);
+    ASSERT(code.getCurr() == stub);
+    exit_to_dispatcher(false);
+}
+
 namespace {
 bool EmitTerminalImpl(A64EmitX64& e, IR::Term::ReturnToDispatch, IR::LocationDescriptor, bool) {
     e.code.ReturnFromRunCode();
@@ -924,6 +1206,10 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::ReturnToDispatch, IR::LocationDes
 }
 
 bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationDescriptor, bool is_single_step) {
+    if (e.nzcv_elided) { // 1.1.0 jit-nzcv-lookahead (only planned with block linking, no cycle counting)
+        e.PS4EmitElidedLink(terminal.next, true);
+        return true;
+    }
     // Used for patches and linking
     if (e.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
         if (e.conf.enable_cycle_counting) {
@@ -976,6 +1262,10 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlock terminal, IR::LocationD
 }
 
 bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlockFast terminal, IR::LocationDescriptor, bool is_single_step) {
+    if (e.nzcv_elided) { // 1.1.0 jit-nzcv-lookahead
+        e.PS4EmitElidedLink(terminal.next, false);
+        return true;
+    }
     if (e.conf.HasOptimization(OptimizationFlag::BlockLinking) && !is_single_step) {
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
         if (e.ps4_shared) {
@@ -1090,6 +1380,9 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::If terminal, IR::LocationDescript
         break;
     default:
         Xbyak::Label pass = e.EmitCond(terminal.if_);
+        // jit-nzcv-lookahead: EmitCond complemented CF for HI/LS (host flags in use); the exit paths
+        // complement it back before they store NZCV.
+        e.nzcv_elided_cmc = e.nzcv_elided && (terminal.if_ == IR::Cond::HI || terminal.if_ == IR::Cond::LS);
         e.EmitLeafTerminal(terminal.else_, initial_location, is_single_step);
         e.code.L(pass);
         e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);

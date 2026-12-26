@@ -6,6 +6,7 @@
 
 #include <fmt/format.h>
 
+#include "common/ps4_fast_lock.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/ps4_hang_diag.h"
 
@@ -127,6 +128,17 @@ void SyncpointManager::Wait(std::atomic<u32>& syncpoint, std::condition_variable
     wait_cv.wait(lk, pred);
 }
 
+// 1.1.0 (agent BI): gpu-fast-lock waiters (texture/buffer/query cache locks) for the hang dump.
+static std::string FastLockSummary() {
+    namespace F = Common::FastLockDetail;
+    const auto r = std::memory_order_relaxed;
+    const std::int64_t n = F::sleepers.load(r);
+    const std::int64_t since = F::oldest_sleep_ms.load(r);
+    return fmt::format("; gpu-fast-lock: {} threads asleep{}, sleeps {}, lost wakeups recovered {} (late re-checks {})",
+                       n, (n > 0 && since) ? fmt::format(" (longest ~{} ms)", F::NowMs() - since) : std::string(),
+                       F::sleeps_total.load(r), F::lost_recovered.load(r), F::late_rechecks.load(r));
+}
+
 // 0.8.2 (agent Q): Vulkan scheduler work queue state for the hang dump (vk-freeze-guard counters).
 static std::string VulkanQueueSummary() {
     namespace D = VideoCommon::PS4HangDiag;
@@ -140,7 +152,8 @@ static std::string VulkanQueueSummary() {
                        since ? fmt::format("in WaitWorker for {} ms", D::NowMs() - since) : std::string("not in WaitWorker"),
                        D::vk_chunks_dispatched.load(r), D::vk_chunks_executed.load(r), D::vk_wait_worker_calls.load(r),
                        D::vk_worker_lost.load(r), D::vk_gpu_lost.load(r), D::vk_kicks.load(r),
-                       D::vk_other_lost.load(r));
+                       D::vk_other_lost.load(r)) +
+           FastLockSummary();
 }
 
 std::string SyncpointManager::DebugSummary() {

@@ -155,6 +155,10 @@ struct EmitContext {
         return !folded_address_adds.empty()
             && std::find(folded_address_adds.begin(), folded_address_adds.end(), inst) != folded_address_adds.end();
     }
+    /// 1.1.0 (agent AR) jit-nzcv-lookahead: the GetNZCVFromOp whose capture is skipped (its add/sub
+    /// still sets the host flags, CF already as the ARM carry; the terminal stores NZCV from them
+    /// on the paths that leave the JIT code). nullptr = none.
+    const IR::Inst* elided_nzcv_get = nullptr;
     RegAlloc& reg_alloc;
     IR::Block& block;
     boost::container::stable_vector<Xbyak::Label>& shared_labels;
@@ -250,6 +254,28 @@ public:
     /// the target PC and returns to the dispatcher.
     bool ps4_shared = false;
     std::mutex* ps4_shared_mutex = nullptr;
+    /// 1.1.0 (agent AU, ps4_fastmem_share.h): jit-base-mark (both cache kinds) and jit-stale-fault
+    /// (shared cache only), set when the emitter is created.
+    bool ps4_base_mark = false;
+    bool ps4_stale_fix = false;
+    /// 1.1.0 jit-sp-pagetable (A64): flag on, and sp_pagetable_active as read at the start of the
+    /// block being emitted (one decision per block: FoldFastmemAddresses, the ldp-walk plan and the
+    /// accesses must agree).
+    bool ps4_sp_pagetable = false;
+    bool ps4_sp_pagetable_block = false;
+    /// 1.1.0 (agent AV) jit-mark-cache (common/ps4_codegen_flags.h): ShouldFastmem reads the block's
+    /// mark state once per Emit (one lock) and does the per-access lookups only for a block that has
+    /// site/base marks. Reset at the start of every Emit (A64/A32), so a recompile sees new marks.
+    bool ps4_mark_cache = false;
+    mutable bool ps4_mark_cache_valid = false;
+    mutable bool ps4_mark_cache_block = false;
+    mutable bool ps4_mark_cache_sites = false;
+    mutable u64 ps4_mark_cache_location = 0;
+    /// jit-stale-fault: set by A64::Jit (a64_interface.cpp) for a shared cache. Called from the fault
+    /// handler, on the faulting core's thread: clears that core's fast dispatch entry for the block
+    /// `descriptor` and its RSB (only that core's own tables - nothing another core reads). False if
+    /// no core of this emitter is running on this thread.
+    bool (*ps4_fault_forget)(const void* emitter, u64 descriptor) = nullptr;
     /// Pads with NOPs so that the field `field_offset` bytes into the next instruction is
     /// `align`-byte aligned (atomic to patch while other cores run the code).
     void PS4AlignPatchField(size_t field_offset, size_t align);

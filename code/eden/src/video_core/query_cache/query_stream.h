@@ -12,6 +12,7 @@
 
 #include "common/assert.h"
 #include "common/common_types.h"
+#include "common/ps4_fast_lock.h"
 #include "video_core/query_cache/bank_base.h"
 #include "video_core/query_cache/query_base.h"
 
@@ -144,7 +145,10 @@ protected:
         UNREACHABLE();
     }
 
-    std::mutex guard;
+    // 1.1.0 (agent BB): user-space lock under gpu-fast-lock (plain std::mutex with
+    // gpu-fast-lock-off). BuildQuery runs for every draw's sample counter: ~0.4% of Odyssey's GPU
+    // thread in libkernel lock/unlock (profile-110b d14-smo).
+    Common::PS4FastLock<std::mutex> guard;
     std::deque<QueryType> slot_queries;
     std::deque<size_t> old_queries;
 };

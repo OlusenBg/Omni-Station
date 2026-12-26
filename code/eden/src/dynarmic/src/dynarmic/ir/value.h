@@ -39,7 +39,7 @@ public:
     using CoprocessorInfo = std::array<u8, 8>;
 
     inline Value() noexcept : type(Type::Void) {}
-    explicit Value(Inst* value);
+    explicit Value(Inst* value) : type(Type::Opaque) { inner.inst = value; }
     explicit Value(A32::Reg value);
     explicit Value(A32::ExtReg value);
     explicit Value(A64::Reg value);
@@ -55,12 +55,13 @@ public:
 
     static Value EmptyNZCVImmediateMarker();
 
-    bool IsIdentity() const noexcept;
-    bool IsEmpty() const noexcept;
-    bool IsImmediate() const noexcept;
-    Type GetType() const noexcept;
+    // 1.1.0 (agent AV): inline (defined at the end of microinstruction.h, which needs Value).
+    inline bool IsIdentity() const noexcept;
+    bool IsEmpty() const noexcept { return type == Type::Void; }
+    inline bool IsImmediate() const noexcept;
+    inline Type GetType() const noexcept;
 
-    Inst* GetInst() const;
+    inline Inst* GetInst() const;
     Inst* GetInstRecursive() const;
     A32::Reg GetA32RegRef() const;
     A32::ExtReg GetA32ExtRegRef() const;
@@ -173,3 +174,6 @@ using NZCV = TypedValue<Type::NZCVFlags>;
 using Table = TypedValue<Type::Table>;
 
 }  // namespace Dynarmic::IR
+
+// The inline Value queries above need Inst (both include orders work: see microinstruction.h's end).
+#include "dynarmic/ir/microinstruction.h"

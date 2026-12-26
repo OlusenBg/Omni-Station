@@ -22,7 +22,8 @@
 
 static std::string g_root; // stands in for "/"
 static std::string Map(const char* p) {
-    return (p && strncmp(p, "/data/", 6) == 0) ? g_root + p : std::string(p ? p : "");
+    // (1.1.0 agent AF: /app0/ too, so a test can put a version.txt there; none by default)
+    return (p && (strncmp(p, "/data/", 6) == 0 || strncmp(p, "/app0/", 6) == 0)) ? g_root + p : std::string(p ? p : "");
 }
 static FILE* t_fopen(const char* p, const char* m) { return fopen(Map(p).c_str(), m); }
 static DIR* t_opendir(const char* p) { return opendir(Map(p).c_str()); }
@@ -253,6 +254,8 @@ extern "C" void ps4_firstboot_show(const Ps4FirstBootView* v) {
         g_firstboot_steps.push_back(step);
 }
 #include "../../eden/externals/ps4sup/first_boot.cpp"
+// 1.1.0 (agent BC): diagnosis reports (run on this thread; a file:// test URL stands in for the relay).
+#include "../../eden/externals/ps4sup/diagnosis.cpp"
 #undef stat
 
 enum : uint32_t { Up = 0x10, Right = 0x20, Down = 0x40, Left = 0x80, L1 = 0x400, R1 = 0x800, Tri = 0x1000,
@@ -317,6 +320,16 @@ int main() {
     Touch("/data/switch-emu/tester-mode-off"); // (tester mode's own tests at the end turn it on)
     Touch("/data/switch-emu/setup-guide-off"); // (0.7.0: the guide has its own test at the end)
     Touch("/data/switch-emu/first-boot-done"); // (0.9.0: the first-boot setup has its own test at the end)
+    if (FILE* f = ::fopen((g_root + "/data/switch-emu/diagnosis.txt").c_str(), "w")) { // (1.1.0 agent BC: own test at the end)
+        fputs("consent no\n", f);
+        ::fclose(f);
+    }
+    // 1.1.0 (agent AF): a fixed date inside the beta, so the tests don't depend on the computer's
+    // clock (after 2026-12-24 the "beta has ended" message took a press and the scripts ran out).
+    if (FILE* f = ::fopen((g_root + "/data/switch-emu/expiry-test-date").c_str(), "w")) {
+        fputs("2026-12-01\n", f);
+        ::fclose(f);
+    }
 
     printf("1. Start the first game (names sorted: Puzzle Party, Sample Platformer, gpu-test)\n");
     Script({X});
@@ -358,6 +371,51 @@ int main() {
     ps4_menu_run();
     Check(Read("/data/switch-emu/options.txt").find("gpu_high=1") != std::string::npos, "options.txt has gpu_high=1");
     Check(Exists("/data/switch-emu/gpu-high"), "this run: GPU accuracy High");
+
+    printf("4b. (1.1.0 agent BG) Settings > Graphics > Smooth frames (R1 R1, Cross, Down x4, Cross): On, then Off\n");
+    {
+        Played("Puzzle Party.nsp", 3500);
+        Chosen("Puzzle Party.nsp");
+        Script({R1, R1, X, Down, Down, Down, Down, X, L1, L1, X});
+        ps4_menu_run();
+        const auto value_of = [](const char* label) {
+            for (size_t i = 0; i < g_setting_labels.size(); i++)
+                if (g_setting_labels[i] == label)
+                    return g_setting_values[i];
+            return std::string("(no row)");
+        };
+        Check(g_setting_labels.size() > 4 && g_setting_labels[4] == "Smooth frames", "the 5th Graphics row is Smooth frames");
+        Check(value_of("Smooth frames") == "On", "Smooth frames shows On");
+        Check(Read("/data/switch-emu/options.txt").find("smooth_frames=1") != std::string::npos, "options.txt: smooth_frames=1");
+        Check(Exists("/data/switch-emu/smooth-frames"), "this run: the smooth-frames flag file");
+        // Tuning written into the flag file by hand survives the next start with the setting on.
+        if (FILE* f = ::fopen((g_root + "/data/switch-emu/smooth-frames").c_str(), "w")) {
+            fputs("25 58 1.25 3.0\n", f);
+            ::fclose(f);
+        }
+        Played("Puzzle Party.nsp", 3600);
+        Chosen("Puzzle Party.nsp");
+        Script({L1, L1, X});
+        ps4_menu_run();
+        Check(Read("/data/switch-emu/smooth-frames") == "25 58 1.25 3.0\n", "the flag file's tuning is kept");
+        Played("Puzzle Party.nsp", 3700);
+        Chosen("Puzzle Party.nsp");
+        Script({R1, R1, X, Down, Down, Down, Down, X, L1, L1, X});
+        ps4_menu_run();
+        Check(value_of("Smooth frames") == "Off", "Smooth frames shows Off again");
+        Check(Read("/data/switch-emu/options.txt").find("smooth_frames=0") != std::string::npos, "options.txt: smooth_frames=0");
+        Check(!Exists("/data/switch-emu/smooth-frames"), "this run: no smooth-frames flag file");
+        // The dev/remote tests' switch smooth-frames-test is never written or deleted by the launcher.
+        if (FILE* f = ::fopen((g_root + "/data/switch-emu/smooth-frames-test").c_str(), "w"))
+            ::fclose(f);
+        Played("Puzzle Party.nsp", 3800);
+        Chosen("Puzzle Party.nsp");
+        Script({L1, L1, X});
+        ps4_menu_run();
+        Check(Exists("/data/switch-emu/smooth-frames-test") && !Exists("/data/switch-emu/smooth-frames"),
+              "smooth-frames-test survives a launch with Smooth frames Off");
+        ::remove((g_root + "/data/switch-emu/smooth-frames-test").c_str());
+    }
 
     printf("5. Sample Platformer: Use the settings for all games\n");
     Played("Puzzle Party.nsp", 4000);
@@ -460,8 +518,9 @@ int main() {
         const std::string txt = Read("/data/switch-emu/launcher.txt");
         Check(txt.rfind("layout 0\n", 0) == 0 && txt.find("ui 0\n") != std::string::npos, "launcher.txt: ui 0 (layout first)");
         Check(g_ui == 0, "Old shown at once");
-        Check(g_setting_labels.size() > 19 && g_setting_labels[16] == "Games layout" && g_setting_labels[19] == "Interface" &&
-                  g_setting_values[19] == "Old",
+        // (1.1.0 agent BG: one more Graphics row, Smooth frames: the Launcher rows start at 17)
+        Check(g_setting_labels.size() > 20 && g_setting_labels[17] == "Games layout" && g_setting_labels[20] == "Interface" &&
+                  g_setting_values[20] == "Old",
               "the Interface row comes after Games layout, Sort games, Screensaver");
         // Right switches back (Left and Cross too: two choices).
         Script({R1, R1, Down, Down, Down, Down, X, Down, Down, Down, Right, Cir, Cir, X});
@@ -996,6 +1055,70 @@ int main() {
         ps4_dev_startup(0, nullptr); // (no exec.txt: started from the home screen again)
         Check(g_exec_paths.size() == 1 && g_exec_paths[0] == "/data/switch-emu/dev/eboot.bin",
               "next start from the home screen: the dev build again");
+        // 1.1.0 (agent AF): a dev build older than the installed package is skipped (the 0.9.0-dev4
+        // eboot left in the slot kept running after 1.0.0 was installed). Equal: runs. A label: runs.
+        {
+            ::mkdir((g_root + "/app0").c_str(), 0777);
+            if (FILE* f = ::fopen((g_root + "/app0/version.txt").c_str(), "w")) {
+                fputs("1.0.0\n", f);
+                ::fclose(f);
+            }
+            const auto start = [&] {
+                g_run = Running{};
+                remove("/data/switch-emu/dev/exec.txt");
+                WriteBoots(0);
+                g_exec_paths.clear();
+                ps4_dev_startup(0, nullptr);
+            };
+            make_eboot("\x4F\x15\x3D\x1D", 2 << 20, 60);
+            write_info("version 0.9.0-dev4\nbuilt 2026-12-17 00:00\nsize 2097152\n");
+            start();
+            Check(Check() == kOlder && g_exec_paths.empty() && !g_run.dev &&
+                      std::string(ps4_self_path()) == "/app0/eboot.bin" && Exists("/data/switch-emu/dev/eboot.bin"),
+                  "dev v0.9.0-dev4 under installed v1.0.0: skipped, the installed program runs, file kept");
+            {
+                char v[96];
+                ps4_dev_settings_value(v, sizeof(v));
+                Check(std::string(v) == "0.9.0-dev4: older than installed (not used)", "row: older than installed");
+            }
+            Check(ps4_dev_update_state() == 0 && !ps4_dev_update_ready() && !ps4_dev_update_ready(),
+                  "an older dev build is never offered as an update");
+            // 1.2.0 (agent BJ): the dev slot compares only the numbers; a -suffix of the installed
+            // version runs (it was skipped before, so dev builds had to be deployed as 1.1.1-devN).
+            write_info("version 1.0.0-dev9\nsize 2097152\n");
+            start();
+            Check(Check() == kReady && g_exec_paths.size() == 1,
+                  "1.0.0-dev9 over installed 1.0.0 (same numbers, -suffix): runs");
+            write_info("version v1.0.0-rc1\nsize 2097152\n");
+            start();
+            Check(Check() == kReady && g_exec_paths.size() == 1, "v1.0.0-rc1 over installed 1.0.0: runs");
+            write_info("version 0.99.9-dev1\nsize 2097152\n");
+            Check(Check() == kOlder, "0.99.9-dev1 under installed 1.0.0 (lower numbers): skipped");
+            write_info("version 0.9.9\nsize 2097152\n");
+            Check(Check() == kOlder, "0.9.9 under installed 1.0.0: skipped");
+            Check(CompareNumericVersions("1.2.0-dev3", "1.2.0") == 0 && CompareNumericVersions("1.1.9", "1.2.0") < 0 &&
+                      CompareNumericVersions("v1.2.1-dev1", "1.2.0") > 0 && CompareVersions("1.2.0-dev3", "1.2.0") < 0,
+                  "dev-slot numbers-only compare; the updater's order unchanged");
+            write_info("version v1.0.0\nsize 2097152\n");
+            start();
+            Check(Check() == kReady && g_exec_paths.size() == 1, "same version (a dev rebuild of 1.0.0): runs");
+            write_info("version 1.1.0-dev1\nsize 2097152\n");
+            start();
+            Check(Check() == kReady && g_exec_paths.size() == 1, "1.1.0-dev1 over installed 1.0.0: runs");
+            write_info("version dev-1225-101500\nsize 2097152\n");
+            start();
+            Check(Check() == kReady && g_exec_paths.size() == 1, "a label (ps4deploy.sh's default): runs");
+            write_info("size 2097152\n");
+            start();
+            Check(Check() == kReady && g_exec_paths.size() == 1, "no version in info.txt: runs");
+            ::remove((g_root + "/app0/version.txt").c_str());
+            write_info("version 0.9.0-dev4\nsize 2097152\n");
+            Check(Check() == kReady, "no installed version.txt: nothing to compare, runs");
+            write_info("version t-42\nbuilt 2026-11-30 10:00\nsize 2097152\n");
+            g_run = Running{};
+            remove("/data/switch-emu/dev/exec.txt");
+            WriteBoots(0);
+        }
         // The remote command.
         ps4remote::Command c;
         std::string err;
@@ -1196,14 +1319,16 @@ int main() {
         Check(tick(0) && g_dlg_body == "This is not released yet, you might be a beta tester then!",
               "no release (404) from Settings: \"This is not released yet, you might be a beta tester then!\"");
         Check(!tick(X) == false && g_dlg_title.empty() && !tick(0), "Cross closes it");
-        // A newer release, but this build only has the PLACEHOLDER key: offered, not installable.
+        // A newer release with the real release key (agent AE, 0.9.0-dev5; the test used to expect the
+        // PLACEHOLDER key's "can't install" text - 1.1.0 agent AF): offered, installable; Circle: Later.
+        // (The no-key text itself is checked with the version order below.)
         release_json("v9.9.9");
         ps4_updater_check_now();
         Check(tick(0) && g_dlg_title == "Omni-Station 9.9.9 is available" &&
                   g_dlg_body.find("- Faster loading") != std::string::npos &&
-                  g_dlg_body.find("can't install updates") != std::string::npos && g_dlg_confirm == "OK",
-              "newer release with the placeholder key: shown, not installable");
-        tick(X);
+                  g_dlg_body.find("Install now?") != std::string::npos && g_dlg_confirm == "Install",
+              "newer release with the release key: shown, installable");
+        tick(Cir);
         // With the dev test key: "Install now?", Cross installs.
         write("/data/switch-emu/update-test-key", "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\n");
         ps4_updater_check_now();
@@ -1390,8 +1515,15 @@ int main() {
               "another key's signature: refused");
         tick(X);
         Check(ps4_version_compare("v1.0.0", "0.7.0") > 0 && ps4_version_compare("1.0.0-dev1", "1.0.0") < 0 &&
-                  ps4_version_compare("0.10.0", "0.9.9") > 0 && ps4_version_compare("v1.2.3", "1.2.3") == 0,
-              "version order");
+                  ps4_version_compare("0.10.0", "0.9.9") > 0 && ps4_version_compare("v1.2.3", "1.2.3") == 0 &&
+                  ps4_version_compare("1.2.0-dev3", "1.2.0") < 0 && ps4_version_compare("1.2.0", "1.2.0-dev3") > 0,
+              "version order (updater: 1.2.0-devN is not newer than 1.2.0)");
+        // 1.1.0 (agent AF): the no-key dialog line names both versions (numbered placeholders).
+        Check(TrF("A newer version (v{1}) is out, but this build (v{2}) can't install it by itself. "
+                  "Install the new version's .pkg by hand.", "1.1.0", "1.0.0") ==
+                  "A newer version (v1.1.0) is out, but this build (v1.0.0) can't install it by itself. "
+                  "Install the new version's .pkg by hand.",
+              "no-key dialog: both versions named");
         remove("/data/switch-emu/update-test-url");
         remove("/data/switch-emu/update-test-key");
         ps4dev::g_run = ps4dev::Running{};
@@ -1616,7 +1748,7 @@ int main() {
         ps4edition::Reset();
         write("/data/switch-emu/expiry-test-date", "soon\n");
         Check(ps4_beta_expired() == by_clock, "a bad test date is ignored (the PS4 clock decides)");
-        remove("/data/switch-emu/expiry-test-date");
+        write("/data/switch-emu/expiry-test-date", "2026-12-01\n"); // (back to the tests' fixed date)
         remove("/data/switch-emu/test-edition.txt");
         ps4dev::g_run.restarted = true;
         ps4edition::Reset();
@@ -1658,6 +1790,167 @@ int main() {
         remove("/data/switch-emu/first-boot-test");
         remove("/data/switch-emu/remote/active.txt");
         Touch("/data/switch-emu/first-boot-done");
+    }
+
+    printf("31. Diagnosis reports (1.1.0): consent popup, a crash and a slow session queued and sent, scrubbing, No\n");
+    {
+        const auto write = [](const std::string& p, const std::string& text) {
+            if (FILE* f = ::fopen((g_root + p).c_str(), "w")) {
+                fputs(text.c_str(), f);
+                ::fclose(f);
+            }
+        };
+        const auto restart = [] { // a new start of the app
+            diag::g_started = false, diag::g_loaded = false, diag::g_popup_done = false, diag::g_popup_shown = false;
+        };
+        const auto reports = [] {
+            int n = 0;
+            if (DIR* d = ::opendir((g_root + "/data/switch-emu/reports").c_str())) {
+                while (dirent* e = readdir(d))
+                    n += e->d_name[0] == 'r';
+                closedir(d);
+            }
+            return n;
+        };
+        diag::g_diag_sync = true;
+        ::mkdir((g_root + "/data/switch-emu/logs").c_str(), 0777);
+        g_profile_name = "Kimberly";
+        username::g_value_loaded = false; // (the name is cached)
+        // Not chosen yet: the popup, Cross = Yes please.
+        remove("/data/switch-emu/diagnosis.txt");
+        restart();
+        g_dlg_title.clear();
+        Script({X, X});
+        ps4_menu_run();
+        Check(Read("/data/switch-emu/diagnosis.txt").find("consent yes") != std::string::npos, "Yes saved");
+        const std::string state = Read("/data/switch-emu/diagnosis.txt");
+        const size_t inst = state.find("install ");
+        Check(inst != std::string::npos && state.size() >= inst + 8 + 32, "a random install ID made");
+        Check(ps4_diagnosis_choice() == 1, "choice reads yes");
+        // A crashed game run, then the next start sends its report (file:// test URL).
+        std::string trace = "[   0.300] [int 1 KiB] username: 0.8.0 auto name on, profile name \"Kimberly\"\n"
+                            "[   8.000] [int 1 KiB] diagnosis: game 0100000000010000 version 1.3.0 title Super Mario Odyssey\n"
+                            "[  11.000] [int 1 KiB] saves: user 5a17c0de-1234-4abc-8def-0123456789ab, existing save at /data/x\n";
+        for (int i = 0; i < 30; i++)
+            trace += "[  " + std::to_string(20 + 5 * i) + ".000] [int 1 KiB] perf: game 30.0 fps, emulation speed 100%\n";
+        trace += "[ 200.000] [int 1 KiB] net: connected to 10.0.0.42 from aa:bb:cc:dd:ee:ff as Kimberly\n"
+                 "[ 200.100] [int 1 KiB] save dir 715F6E856C9C58253FA3244EA37BB33E, path /user/home/1a2b3c4d/x, jit 0x1020a15300\n"
+                 "crashed (see crash.log)\n";
+        write("/data/switch-emu/logs/boot-trace.prev.log", trace);
+        write("/data/switch-emu/logs/crash.log", "\n=== signal 11 (code 1), fault address 0x10, thread old\nrip 0x1 elf 0x2\n"
+                                                 "\n=== signal 11 (code 2), fault address 0x0, thread GPU\n"
+                                                 "rip 0x8001234 elf 0x401234, rsp 0x7ee000000, text at 0x400000\n"
+                                                 "rdi 0x1  rsi 0x2  rdx 0x3  rcx 0x4\ncode addresses on the stack (elf):\n"
+                                                 "  [rsp+0x8] 0x401111\n  [rsp+0x10] 0x402222\n");
+        write("/data/switch-emu/diagnosis-test-url", "file:///data/switch-emu/sent.json\n");
+        restart();
+        Script({X});
+        ps4_menu_run();
+        std::string sent = Read("/data/switch-emu/sent.json");
+        Check(sent.find("\"kind\": \"crash\"") != std::string::npos, "crash report sent");
+        Check(sent.find("\"game\": \"Super Mario Odyssey\"") != std::string::npos &&
+                  sent.find("\"title_id\": \"0100000000010000\"") != std::string::npos &&
+                  sent.find("\"game_version\": \"1.3.0\"") != std::string::npos,
+              "game, title ID and version in it");
+        Check(sent.find("\"model\": \"PS4 Pro\"") != std::string::npos, "model (this test's console is a Pro)");
+        Check(sent.find("\"avg_fps\": 30.0") != std::string::npos, "average fps in it");
+        Check(sent.find("fault address 0x0, thread GPU") != std::string::npos && sent.find("0x402222") != std::string::npos &&
+                  sent.find("thread old") == std::string::npos && sent.find("rdi 0x1") == std::string::npos,
+              "crash summary: the last entry, without registers");
+        Check(sent.find("Kimberly") == std::string::npos && sent.find("192.168") == std::string::npos &&
+                  sent.find("aa:bb") == std::string::npos && sent.find("5a17c0de") == std::string::npos &&
+                  sent.find("715F6E85") == std::string::npos && sent.find("1a2b3c4d") == std::string::npos,
+              "scrubbed: no names, IPs, MACs, user / save / home IDs");
+        Check(sent.find("<ip>") != std::string::npos && sent.find("<mac>") != std::string::npos &&
+                  sent.find("<user>") != std::string::npos && sent.find("0x1020a15300") != std::string::npos &&
+                  sent.find("[line removed]") != std::string::npos,
+              "scrub markers there, code addresses kept");
+        Check(reports() == 0, "the queue is empty after sending");
+        // The same run isn't reported twice.
+        remove("/data/switch-emu/sent.json");
+        restart();
+        Script({X});
+        ps4_menu_run();
+        Check(!Exists("/data/switch-emu/sent.json"), "the same run isn't reported again");
+        // A slow session: 70 perf lines (almost 6 minutes of frames) at 10 fps, no crash.
+        trace = "[   8.000] [int 1 KiB] diagnosis: game 0100F2C0115B6000 version 1.2.1 title Slow Game\n";
+        for (int i = 0; i < 70; i++)
+            trace += "[  " + std::to_string(20 + 5 * i) + ".000] [int 1 KiB] perf: game 10.0 fps, emulation speed 100%\n";
+        write("/data/switch-emu/logs/boot-trace.prev.log", trace);
+        restart();
+        Script({X});
+        ps4_menu_run();
+        sent = Read("/data/switch-emu/sent.json");
+        Check(sent.find("\"kind\": \"slow\"") != std::string::npos && sent.find("\"minutes\": 5") != std::string::npos &&
+                  sent.find("\"crash\": \"\"") != std::string::npos,
+              "slow session (10 fps, 5+ min) sent");
+        // Slow but short (2 minutes): nothing.
+        remove("/data/switch-emu/sent.json");
+        trace = "[   8.000] [int 1 KiB] diagnosis: game 0100F2C0115B6000 version 1.2.1 title Slow Game\n";
+        for (int i = 0; i < 24; i++)
+            trace += "[  " + std::to_string(20 + 5 * i) + ".000] [int 1 KiB] perf: game 9.0 fps\n";
+        write("/data/switch-emu/logs/boot-trace.prev.log", trace);
+        restart();
+        Script({X});
+        ps4_menu_run();
+        Check(!Exists("/data/switch-emu/sent.json") && reports() == 0, "a short slow session: no report");
+        // No connection: kept, five tries, then dropped.
+        write("/data/switch-emu/diagnosis-test-url", "file:///data/switch-emu/no-such-dir/sent.json\n");
+        write("/data/switch-emu/logs/boot-trace.prev.log", trace + "crashed (see crash.log)\n");
+        restart();
+        Script({X});
+        ps4_menu_run();
+        Check(reports() == 1, "not sent: kept for the next start");
+        for (int i = 0; i < 4; i++) {
+            restart();
+            Script({X});
+            ps4_menu_run();
+        }
+        Check(reports() == 1, "still kept after 5 tries");
+        restart();
+        Script({X});
+        ps4_menu_run();
+        Check(reports() == 0, "dropped at the 6th start (5 tries)");
+        // The queue's cap.
+        for (int i = 0; i < 12; i++)
+            write("/data/switch-emu/reports/r000000000" + std::to_string(i % 10) + "-00" + std::to_string(i) + ".t0.json", "{}");
+        write("/data/switch-emu/logs/boot-trace.prev.log", trace + "crashed (see crash.log)\n\n");
+        {
+            std::lock_guard lock(diag::g_mutex);
+            diag::TrimQueueLocked();
+        }
+        Check(reports() == diag::kMaxQueued, "the queue keeps at most 8 reports");
+        // No: the queue and the install ID go, and nothing is written or sent after.
+        ps4_diagnosis_set_choice(false);
+        Check(Read("/data/switch-emu/diagnosis.txt") == "consent no\n", "No: only the choice is kept");
+        Check(reports() == 0, "No: the queue is deleted");
+        write("/data/switch-emu/diagnosis-test-url", "file:///data/switch-emu/sent.json\n");
+        write("/data/switch-emu/logs/boot-trace.prev.log", trace + "crashed (see crash.log)\n\n\n");
+        restart();
+        g_dlg_title.clear();
+        Script({X});
+        ps4_menu_run();
+        Check(!Exists("/data/switch-emu/sent.json") && reports() == 0 && g_dlg_title.empty(),
+              "No: no popup, nothing queued or sent");
+        Check(Read("/data/switch-emu/diagnosis.txt") == "consent no\n", "No: diagnosis.txt unchanged");
+        // Not chosen, Circle = No thank you; a remote script keeps the popup away.
+        remove("/data/switch-emu/diagnosis.txt");
+        restart();
+        Script({Cir, X});
+        ps4_menu_run();
+        Check(Read("/data/switch-emu/diagnosis.txt") == "consent no\n", "Circle: No thank you");
+        remove("/data/switch-emu/diagnosis.txt");
+        restart();
+        ::mkdir((g_root + "/data/switch-emu/remote").c_str(), 0777);
+        Touch("/data/switch-emu/remote/active.txt");
+        ps4_diagnosis_launcher_start(true);
+        Check(!ps4_diagnosis_tick(0) && !Exists("/data/switch-emu/diagnosis.txt"), "not while a remote script runs");
+        remove("/data/switch-emu/remote/active.txt");
+        remove("/data/switch-emu/diagnosis-test-url");
+        write("/data/switch-emu/diagnosis.txt", "consent no\n");
+        restart();
+        g_profile_name = "Eden";
+        username::g_value_loaded = false;
     }
 
     printf("\n%s (%s)\n", g_failures ? "FAILED" : "all passed", g_root.c_str());

@@ -15,6 +15,7 @@
 
 #include "video_core/surface.h"
 #include "video_core/texture_cache/image_base.h"
+#include "video_core/texture_cache/ps4_staging_split.h"
 #include "video_core/texture_cache/types.h"
 #include "video_core/textures/texture.h"
 
@@ -85,6 +86,29 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
                   Common::ScratchBuffer<u8>& tmp_buffer);
+
+// 1.1.0 staging-split (texture_cache/ps4_staging_split.h): the packed layouts of UnswizzleImage,
+// ConvertImage and FullDownloadCopies as split sources, and the per-piece versions of the three.
+// The Sources functions return false for a layout the split doesn't handle (whole-buffer path).
+[[nodiscard]] bool PS4UnswizzleSources(const ImageInfo& info, std::vector<PS4Split::Source>& out);
+/// Writes `piece` of UnswizzleImage's output (piece.bytes bytes) to output.
+void PS4UnswizzlePiece(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+                       std::span<const u8> input, const PS4Split::Source& source,
+                       const PS4Split::Piece& piece, std::span<u8> output);
+/// ConvertImage's output layout for UnswizzleImage's copies `input_copies` (2D only).
+[[nodiscard]] bool PS4ConvertedSources(const ImageInfo& info, std::span<const BufferImageCopy> input_copies,
+                                       std::vector<PS4Split::Source>& out);
+/// Converts layers [layer_first, layer_first + layer_count) of input_copies[index] to output
+/// (offset 0), as ConvertImage does for those layers.
+void PS4ConvertLayers(std::span<const u8> input, const ImageInfo& info,
+                      std::span<const BufferImageCopy> input_copies, u32 index, s32 layer_first,
+                      s32 layer_count, std::span<u8> output);
+[[nodiscard]] bool PS4DownloadSources(const ImageInfo& info, std::vector<PS4Split::Source>& out);
+/// Writes `piece` of a FullDownloadCopies layout (its bytes in `memory`) back to guest memory, as
+/// SwizzleImage does for that region.
+void PS4SwizzlePiece(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+                     const PS4Split::Source& source, const PS4Split::Piece& piece,
+                     std::span<const u8> memory, Common::ScratchBuffer<u8>& tmp_buffer);
 
 [[nodiscard]] bool IsBlockLinearSizeCompatible(const ImageInfo& new_info,
                                                const ImageInfo& overlap_info, u32 new_level,

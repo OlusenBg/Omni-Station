@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/ps4_fast_lock.h"
 #include <ranges>
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -145,8 +146,12 @@ private:
 
     Tegra::MaxwellDeviceMemoryManager& device_memory;
 
-    mutable std::mutex lookup_mutex;
-    std::mutex invalidation_mutex;
+    // 1.1.0 (agent BB): user-space locks under gpu-fast-lock (common/ps4_fast_lock.h; with
+    // gpu-fast-lock-off they are plain std::mutex as before). Taken per draw (RefreshStages ->
+    // TryGet) and per invalidated range (FlushCaching -> InvalidateRegion): ~0.5% of Odyssey's
+    // GPU thread in libkernel lock/unlock (profile-110b d14-smo).
+    mutable Common::PS4FastLock<std::mutex> lookup_mutex;
+    Common::PS4FastLock<std::mutex> invalidation_mutex;
 
     ::Common::unordered_map<u64, std::unique_ptr<Entry>> lookup_cache;
     ::Common::unordered_map<u64, std::vector<Entry*>> invalidation_cache;

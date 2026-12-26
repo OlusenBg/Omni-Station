@@ -294,6 +294,11 @@ void A64EmitX64::GenFastmemFallbacks() {
 // path forms the full address for the fallback itself (EmitMemoryRead/Write).
 void A64EmitX64::FoldFastmemAddresses(A64EmitContext& ctx) {
     ctx.folded_address_adds.clear();
+#if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
+    // 1.1.0 jit-sp-pagetable: decided once per block, here at the start of Emit (before anything calls
+    // ShouldFastmem for this block).
+    ps4_sp_pagetable_block = ps4_sp_pagetable && PS4Fastmem::sp_pagetable_active.load(std::memory_order_relaxed);
+#endif
     if (!conf.HasOptimization(OptimizationFlag::HostRegisterLocality) || !conf.fastmem_pointer
         || conf.fastmem_address_space_bits != 64) {
         return;
@@ -318,6 +323,192 @@ void A64EmitX64::FoldFastmemAddresses(A64EmitContext& ctx) {
         }
         ctx.folded_address_adds.push_back(add);
     }
+}
+
+// 1.1.0 (agent AR) jit-ldp-walk (common/ps4_codegen_flags.h). Groups of 2-4 plain (unordered) 32/64-bit
+// loads, or stores, that use the page-table walk (no fastmem: a page-table-only config, or a block or
+// access site marked after a fastmem fault), at consecutive addresses base+off, base+off+size, ...
+// (ldp/stp give exactly that IR: the second address is Add64(first, size)). Between the members only
+// guest-register gets/sets and plain address arithmetic may come, and no use of an earlier member's
+// loaded value. The whole group is then emitted at its last member's place (PS4EmitMemoryGroup):
+// moving the loads/stores down past those instructions changes nothing they could see. Off with the
+// debugger's memory-abort checks (an abort exits at the access's own PC).
+void A64EmitX64::PS4PlanMemoryGroups(A64EmitContext& ctx) {
+    ps4_mem_groups.clear();
+    if (!CodegenLdpWalk() || !conf.page_table || !conf.absolute_offset_page_table || conf.check_halt_on_memory_access)
+        return;
+    const auto kind = [](IR::Opcode op, bool& write, size_t& bits) {
+        switch (op) {
+        case IR::Opcode::A64ReadMemory32: write = false; bits = 32; return true;
+        case IR::Opcode::A64ReadMemory64: write = false; bits = 64; return true;
+        case IR::Opcode::A64WriteMemory32: write = true; bits = 32; return true;
+        case IR::Opcode::A64WriteMemory64: write = true; bits = 64; return true;
+        default: return false;
+        }
+    };
+    // base + off of an address value (Add64(base, imm) with no carry-in), or (value, 0)
+    struct Addr {
+        const IR::Inst* value = nullptr;  ///< the address itself
+        const IR::Inst* base = nullptr;
+        u64 off = 0;
+    };
+    const auto decompose = [](const IR::Value& v, Addr& a) {
+        if (v.IsImmediate())
+            return false;
+        a.value = v.GetInst();
+        a.base = a.value;
+        a.off = 0;
+        if (a.value->GetOpcode() == IR::Opcode::Add64 && !a.value->GetArg(0).IsImmediate() && a.value->GetArg(1).IsImmediate()
+            && a.value->GetArg(2).IsImmediate() && !a.value->GetArg(2).GetU1()) {
+            a.base = a.value->GetArg(0).GetInst();
+            a.off = a.value->GetArg(1).GetImmediateAsU64();
+        }
+        return true;
+    };
+    const auto plain_access = [&](IR::Inst& inst, bool write) {
+        const IR::AccType acc = inst.GetArg(write ? 3 : 2).GetAccType();
+        return (acc == IR::AccType::NORMAL || acc == IR::AccType::VEC) && !ShouldFastmem(ctx, &inst)
+            && (inst.GetArg(1).IsImmediate() || !ctx.IsFoldedAddressAdd(inst.GetArg(1).GetInst()));
+    };
+    // instructions allowed between members: no memory, no host calls, no flags, no exits
+    const auto neutral = [](const IR::Inst& inst) {
+        switch (inst.GetOpcode()) {
+        case IR::Opcode::A64GetX:
+        case IR::Opcode::A64GetW:
+        case IR::Opcode::A64GetSP:
+        case IR::Opcode::A64SetX:
+        case IR::Opcode::A64SetW:
+        case IR::Opcode::A64SetSP:
+        case IR::Opcode::LeastSignificantWord:
+        case IR::Opcode::SignExtendWordToLong:
+        case IR::Opcode::ZeroExtendWordToLong:
+            return true;
+        case IR::Opcode::Add32:
+        case IR::Opcode::Add64:
+        case IR::Opcode::Sub32:
+        case IR::Opcode::Sub64:
+            return !inst.HasAssociatedPseudoOperation();
+        default:
+            return false;
+        }
+    };
+
+    auto& insts = ctx.block.instructions;
+    for (auto it = insts.begin(); it != insts.end(); ++it) {
+        bool write = false;
+        size_t bits = 0;
+        if (!kind(it->GetOpcode(), write, bits) || !plain_access(*it, write))
+            continue;
+        Addr lead;
+        if (!decompose(it->GetArg(1), lead))
+            continue;
+        PS4MemGroup group;
+        group.members[0] = &*it;
+        group.count = 1;
+        group.bitsize = bits;
+        group.write = write;
+        auto last = it;
+        for (auto jt = std::next(it); jt != insts.end() && group.count < group.members.size(); ++jt) {
+            bool w2 = false;
+            size_t b2 = 0;
+            if (kind(jt->GetOpcode(), w2, b2)) {
+                if (w2 != write || b2 != bits || !plain_access(*jt, w2))
+                    break;
+                Addr a;
+                if (!decompose(jt->GetArg(1), a))
+                    break;
+                // offset from the leader's address: Add64(leader address, k) or Add64(same base, off + k)
+                u64 rel;
+                if (a.base == lead.value)
+                    rel = a.off;
+                else if (a.base == lead.base)
+                    rel = a.off - lead.off;
+                else
+                    break;
+                if (rel != group.count * (bits / 8))
+                    break;
+                group.members[group.count++] = &*jt;
+                last = jt;
+                continue;
+            }
+            if (!neutral(*jt))
+                break;
+            if (!write) { // an earlier member's value used before the last member: the group ends here
+                bool uses = false;
+                for (size_t a = 0; a < jt->NumArgs(); a++) {
+                    const IR::Value v = jt->GetArg(a);
+                    if (!v.IsImmediate())
+                        for (size_t m = 0; m < group.count; m++)
+                            uses |= v.GetInst() == group.members[m];
+                }
+                if (uses)
+                    break;
+            }
+        }
+        if (group.count >= 2) {
+            ps4_mem_groups.push_back(group);
+            it = last;
+        }
+    }
+}
+
+// The members' addresses are leader + k*size by construction (PS4PlanMemoryGroups). Fast path: one
+// walk for the leader (with its misalignment and marked-page checks), then a check that the last
+// byte of the group is in the same page, then all accesses through that page. Otherwise (walk
+// failed, page crossed): each member's own fallback, in program order - exactly the per-access
+// slow paths.
+void A64EmitX64::PS4EmitMemoryGroup(A64EmitContext& ctx, const PS4MemGroup& group) {
+    const size_t n = group.count;
+    const size_t bytes = group.bitsize / 8;
+    boost::container::static_vector<RegAlloc::ArgumentInfo, 4> args;
+    for (size_t k = 0; k < n; k++)
+        args.push_back(ctx.reg_alloc.GetArgumentInfo(group.members[k]));
+    std::array<Xbyak::Reg64, 4> vaddr;  // (Reg64() is explicit: no {} here)
+    std::array<int, 4> value_idx{};
+    for (size_t k = 0; k < n; k++)
+        vaddr[k] = ctx.reg_alloc.UseGpr(code, args[k][1]);
+    for (size_t k = 0; k < n; k++)
+        value_idx[k] = group.write ? ctx.reg_alloc.UseGpr(code, args[k][2]).getIdx() : ctx.reg_alloc.ScratchGpr(code).getIdx();
+    const Xbyak::Reg64 span = ctx.reg_alloc.ScratchGpr(code);
+
+    SharedLabel slow = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+    const auto page_ptr = EmitVAddrLookup(code, ctx, group.bitsize, *slow, vaddr[0]);  // page + vaddr[0]
+    code.lea(span, code.ptr[vaddr[0] + int(n * bytes - 1)]);
+    code.xor_(span, vaddr[0]);
+    code.test(span, u32(0xFFFFF000));  // sign-extended: bits 12-63 (the page) differ?
+    code.jnz(*slow, code.T_NEAR);
+    for (size_t k = 0; k < n; k++) {
+        const auto addr = page_ptr + k * bytes;
+        if (group.bitsize == 64) {
+            if (group.write)
+                EmitWriteMemoryMov<64>(code, addr, value_idx[k], false);
+            else
+                EmitReadMemoryMov<64>(code, value_idx[k], addr, false);
+        } else {
+            if (group.write)
+                EmitWriteMemoryMov<32>(code, addr, value_idx[k], false);
+            else
+                EmitReadMemoryMov<32>(code, value_idx[k], addr, false);
+        }
+    }
+    std::array<void (*)(), 4> fallback{};
+    for (size_t k = 0; k < n; k++) {
+        const auto key = std::make_tuple(false, group.bitsize, vaddr[k].getIdx(), value_idx[k]);
+        fallback[k] = group.write ? write_fallbacks[key] : read_fallbacks[key];
+    }
+    ctx.deferred_emits.emplace_back([=, this] {
+        code.L(*slow);
+        for (size_t k = 0; k < n; k++)
+            code.call(fallback[k]);
+        code.jmp(*end, code.T_NEAR);
+    });
+    code.L(*end);
+    if (!group.write) {
+        for (size_t k = 0; k < n; k++)
+            ctx.reg_alloc.DefineValue(code, group.members[k], Xbyak::Reg64{value_idx[k]});
+    }
+    ps4_mem_groups_emitted++;
+    PS4ArStatBump(2);
 }
 
 void A64EmitX64::EmitA64ReadMemory8(A64EmitContext& ctx, IR::Inst* inst) {

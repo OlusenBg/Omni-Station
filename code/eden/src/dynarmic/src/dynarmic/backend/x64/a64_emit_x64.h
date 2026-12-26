@@ -106,6 +106,8 @@ public:
         // (0.4.0: the two small fields first, into the padding after `recompile` - 56 bytes, not 64.)
         u8 ps4_len = 0;    ///< bytes of the access at the site (up to the code after it)
         bool ps4_patched = false;
+        bool ps4_sp = false;  ///< 1.1.0 jit-sp-pagetable: the address is SP + imm (in the padding)
+        u32 ps4_base = 0;  ///< 1.1.0 jit-base-mark: IR name of the address's base value (0: none); in the padding
         u64 ps4_next = 0;  ///< next fastmem site of the same block (a ring); 0 = not linked
         u64 ps4_slow = 0;  ///< the site's slow path (its abort label: page-table/callback access, then on)
 #endif
@@ -128,6 +130,41 @@ public:
     void EmitExclusiveReadMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>
     void EmitExclusiveWriteMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
+
+    // 1.1.0 (agent AR) jit-nzcv-lookahead (a64_nzcv_lookahead.h). Planned per block in Emit; while
+    // the terminal is emitted, nzcv_elided says the block did not store NZCV and the host flags hold
+    // it (CF as the ARM carry, complemented again when nzcv_elided_cmc: EmitCond's HI/LS cmc).
+    struct PS4NzcvPlan {
+        const IR::Inst* set = nullptr;  ///< the block's final A64SetNZCV (not emitted)
+        const IR::Inst* get = nullptr;  ///< its GetNZCVFromOp (not emitted; the add/sub skips the capture)
+        std::array<std::pair<u64, u64>, 4> peek{};  ///< guest ranges read at the targets [begin, end) (2 per target: jit-follow-b)
+        size_t peek_count = 0;
+    };
+    PS4NzcvPlan PS4PlanNzcvElision(const IR::Block& block, bool is_single_step);
+    bool nzcv_elided = false;
+    bool nzcv_elided_cmc = false;
+    /// Stores NZCV from the host flags (cold exit paths of an elided block). Uses rax.
+    void PS4EmitNzcvMaterialize();
+    /// The block exits of an elided block (see EmitTerminalImpl for LinkBlock / LinkBlockFast).
+    void PS4EmitElidedLink(const IR::LocationDescriptor& next, bool halt_check);
+    u64 ps4_nzcv_elided_blocks = 0;  ///< statistics
+    u64 ps4_nzcv_lookahead_tries = 0;
+    /// Host builds only: process-wide counters for the tests (0 elided blocks, 1 lookahead tries,
+    /// 2 memory groups), read through dynarmic_ps4_ar_stat() (a64_emit_x64.cpp).
+    static void PS4ArStatBump(int which);
+
+    // 1.1.0 (agent AR) jit-ldp-walk: 2-4 adjacent no-fastmem 32/64-bit loads (or stores) off one base
+    // value, emitted together at the last one's place with one page-table walk.
+    struct PS4MemGroup {
+        std::array<IR::Inst*, 4> members{};
+        size_t count = 0;
+        size_t bitsize = 0;
+        bool write = false;
+    };
+    std::vector<PS4MemGroup> ps4_mem_groups;  ///< of the block being emitted
+    void PS4PlanMemoryGroups(A64EmitContext& ctx);
+    void PS4EmitMemoryGroup(A64EmitContext& ctx, const PS4MemGroup& group);
+    u64 ps4_mem_groups_emitted = 0;  ///< statistics (host tests)
 
     // Terminal instruction emitters
     bool EmitLeafTerminal(IR::Term::LeafTerminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) noexcept override;
@@ -183,6 +220,9 @@ public:
     /// entries could otherwise only be dropped by clearing it.
     bool ps4_ring = false;
     ::Common::unordered_map<IR::LocationDescriptor, std::pair<u64, u64>> ps4_block_span;
+    /// 1.1.0 jit-nzcv-lookahead (ring mode): the guest ranges an elided block read at its link
+    /// targets - guest code changes there must drop the block too.
+    ::Common::unordered_map<IR::LocationDescriptor, std::array<std::pair<u64, u64>, 4>> ps4_block_peek;
     /// Drops every block emitted in [begin, end) of the code cache, live or dead (invalidated earlier),
     /// and everything that points into that range, so it can be written again: links from other
     /// blocks are unpatched, fastmem site records and patch locations in it are forgotten. Only between

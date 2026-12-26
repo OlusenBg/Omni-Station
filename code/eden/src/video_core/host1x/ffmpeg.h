@@ -210,6 +210,17 @@ struct FrameDimensions {
     s32 height{};
 };
 
+/// PS4 1.1.0 (agent AI, measurement only): vic.cpp calls this for every output frame composed
+/// from a decoded video frame; with the decode counts in DecodeApi it makes the boot-trace line
+/// "video: decoded N / shown M frames, ..." every 10 s while a video plays. No-op off the PS4.
+void NoteVideoFrameShown();
+
+/// PS4 1.1.0 (agent AL, measurement only): vic.cpp times every Vic::Execute with these two, for
+/// the "avg vic" part of the same line. VideoTimerNs() returns 0 and NoteVicRun does nothing off
+/// the PS4.
+u64 VideoTimerNs();
+void NoteVicRun(u64 start_ns);
+
 class DecodeApi {
 public:
     YUZU_NON_COPYABLE(DecodeApi);

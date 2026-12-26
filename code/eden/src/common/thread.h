@@ -113,6 +113,8 @@ void SetCurrentThreadToBackgroundWork();
 void SetCurrentThreadToAllCores();
 /// PS4 (0.5.0, core7-offload with "hle"): HLE service threads to the 7th core. No-op elsewhere.
 void SetCurrentServiceThreadPlacement(const char* name);
+/// PS4 (1.2.0): call once on the main thread at start (core6-off keeps it off core 6). No-op elsewhere.
+void Ps4MainThreadStart();
 
 void RefreshThreadPolicies();
 void PollThreadPolicies();

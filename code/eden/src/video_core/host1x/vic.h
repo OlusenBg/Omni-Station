@@ -616,8 +616,14 @@ private:
     void ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool interlaced) noexcept;
     void ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool top_field) noexcept;
     void ReadY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar) noexcept;
-    void WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) noexcept;
-    void WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixelFormat format) noexcept;
+    /// prefilled (PS4 1.1.0 vic-fast): luma_scratch/chroma_scratch already hold Decode's output.
+    void WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config, bool prefilled = false) noexcept;
+    /// scratch_only (PS4 1.1.0 vic-fast replay): only the scratch-buffer part, no guest write.
+    void WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixelFormat format, bool scratch_only = false) noexcept;
+
+    // PS4 1.1.0 vic-fast (agent AW, vic_fast.h): one-pass conversion for the common case.
+    bool TryFastFrame(const ConfigStruct& config, size_t slot_index, const std::shared_ptr<const FFmpeg::Frame>& frame) noexcept;
+    void ReplayFastFrame() noexcept;
 
     VicRegisters regs{};
 
@@ -631,6 +637,21 @@ private:
     s32 nvdec_id{-1};
     bool has_decoded_frame{};
     bool slot_alloc_failed{}; ///< a Read* couldn't allocate slot_surface: skip the frame
+
+    // vic-fast: the last frame done in one pass. Its Read/Blend (and block-linear scratch) results
+    // were never stored in slot_surface/output_surface/luma_scratch; ReplayFastFrame() runs the old
+    // passes for it (no guest write) before anything else uses those buffers, so they always hold
+    // exactly what the old path would have left there.
+    struct FastKey {
+        u32 slot_w, slot_h, in_w, in_h, cover_w, cover_h, out_w, out_h, luma_w, luma_h, block_linear, nv12;
+        bool operator==(const FastKey&) const = default;
+    };
+    std::shared_ptr<const FFmpeg::Frame> fast_frame;
+    ConfigStruct fast_config{};
+    FastKey fast_key{};
+    size_t fast_slot{};
+    bool fast_planar{};
+    bool fast_pending{};
     u32 syncpoint;
 };
 

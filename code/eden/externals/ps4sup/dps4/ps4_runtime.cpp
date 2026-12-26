@@ -399,6 +399,7 @@ struct HeapExtent {
 HeapExtent g_extent[MAX_OVERFLOW_HEAPS];  // under g_growLock
 std::atomic<unsigned> g_growGen{0};       // bumped on every new heap or regrow (fromOverflow rescans)
 long long g_lastGrowMs = 0;               // under g_growLock
+long long g_lastRegrowMs = -1000000;      // under g_growLock (1.1.0 heap-trim-short)
 size_t g_trimCredit = 0;                  // under g_growLock
 bool g_trimBroken = false;                // under g_growLock: a kernel call failed, trimming stopped
 bool g_regrowBroken = false;              // under g_growLock
@@ -411,16 +412,44 @@ int g_hugeLogs = 0;              // under g_growLock (log lines)
 // Huge blocks: one direct memory mapping per allocation. A slot is claimed (base set, release)
 // only under g_growLock; any thread frees it by swapping base back to 0, then unmapping.
 // Lookups (free, realloc, usable size) cost one atomic load while no huge block is live.
-constexpr int MAX_HUGE_BLOCKS = 16;
+// 1.1.0 heap-mid-map (agent AP; default on, /data/switch-emu/heap-mid-map-off turns it off): requests
+// of MID_REQUEST up to HUGE_REQUEST that no heap can hold get such a mapping too (at most MID_SLOTS
+// of the slots), instead of growing the heaps. TotK dev6's 256 MiB heap surge at 1534 s was exactly
+// this: the 121-layer ASTC array's chunked decode (tex-astc-chunked) mallocs a 41 MiB input buffer
+// (64 MiB heap step) and six ~15 MiB part buffers (six 32 MiB steps: 64 + 6 x 32 = 256 MiB), all
+// alive together while the game loads; afterwards the heaps held them as free holes that heap-trim
+// can't give back. A mapping goes back to the kernel the moment it is freed. Allowed while
+// DMEM_LAST_RESORT_FLOOR stays free after it; otherwise the heaps grow under their rules as before.
+constexpr int MAX_HUGE_BLOCKS = 32;
+constexpr int MID_SLOTS = 24;
+constexpr size_t MID_REQUEST = 8 * MB;
 struct HugeBlock {
     std::atomic<uintptr_t> base{0};
     std::atomic<size_t> size{0};
     std::atomic<off_t> phys{0};
+    std::atomic<bool> mid{false};
 };
 HugeBlock g_huge[MAX_HUGE_BLOCKS];
 std::atomic<int> g_hugeLive{0};
 std::atomic<size_t> g_hugeTotal{0};
 std::atomic<int> g_hugeFreeLogs{0};
+std::atomic<int> g_midLive{0};
+std::atomic<size_t> g_midTotal{0};
+std::atomic<unsigned long long> g_midMaps{0}, g_midBytes{0}, g_midRefused{0};
+std::atomic<int> g_midLogs{0};
+std::atomic<bool> g_hugeUnaligned{false};  // a mapping not 2 MiB aligned (never expected): free scans always
+int g_midFlag = -1;  // under g_growLock
+int midMapOn() {
+    if (g_midFlag < 0) {
+        struct stat st;
+        g_midFlag = stat("/data/switch-emu/heap-mid-map-off", &st) == 0 ? 0 : 1;
+        heapLog("[dolphin] heap: 1.1.0 heap-mid-map %s\n",
+                g_midFlag ? "on (default; off: heap-mid-map-off): 8-64 MiB blocks no heap can hold get a direct "
+                            "memory mapping of their own, given back when freed"
+                          : "off (heap-mid-map-off)");
+    }
+    return g_midFlag;
+}
 
 void backoff(unsigned& pauses);
 
@@ -465,6 +494,93 @@ size_t freeDirectMemory(size_t* largest_out) {
     return total;
 }
 
+// 1.1.0 dmem-top (agent AP; OPT-IN, flag file /data/switch-emu/dmem-top): placement.
+// The kernel hands out direct memory first-fit from the lowest address of the search range (seen in
+// radv-ps4.log: freed BOs are reused, small BOs fill holes below bigger ones). Everybody searched
+// [0, total), so the emulated DRAM's 2 MiB chunks, the overflow heaps and the GPU's VMA blocks /
+// dedicated allocations were interleaved, and every freed GPU range was cut up by the next DRAM
+// commits (TotK dev6: 350-450 MiB free in ~20 pieces, largest 52-60 MiB, a 17 MiB staging buffer
+// failed). Now the long-lived small users (DRAM chunks, overflow heaps and their regrow pieces,
+// the large vectors / JIT tables) take memory from the TOP: they search 32 MiB bands from the top
+// down and take the highest band with room. GPU memory (RADV) and short-lived blocks keep the
+// kernel's first-fit from the BOTTOM. The idea: free space stays one run in the middle.
+// Why opt-in: a host simulation (first-fit kernel model, 4608 MiB, DRAM 2 MiB chunks growing in
+// phases with decommits, GPU 16 MiB blocks + 9-69/171 MiB dedicated churning, 20 seeds) gave 2-3x
+// MORE failed GPU allocations with DRAM from the top than with plain first-fit: the GPU's own
+// churn fragments the bottom, and first-fit DRAM chunks were filling those small holes. Heaps from
+// the top alone were neutral. Kept for a hardware A/B (the report below shows the free blocks'
+// offsets), not as a default.
+// The band to start at is remembered per size class (`hint`); every 32nd call starts at the top
+// again, so space freed above (dram-decommit, heap-trim) is found. Signal-safe (DRAM commits run
+// in the fault handler): kernel calls and atomics only, plus one log line on first use.
+constexpr off_t TOP_BAND = 32 * MB;
+constexpr int32_t DMEM_NO_MEMORY = static_cast<int32_t>(0x80020023);  // what a full range returns
+std::atomic<int> g_topOn{-1};  // -1 not read yet, 0 off, 1 on
+std::atomic<unsigned> g_topHint[2];
+std::atomic<unsigned> g_topTick{0};
+std::atomic<unsigned long long> g_topPlaced{0}, g_topBytes{0}, g_topCalls{0}, g_topFallbacks{0};
+std::atomic<long long> g_topLowest{-1};  // lowest offset a top placement got (MiB report)
+std::atomic<int32_t> g_topError{0};
+
+int dmemTopOn() {
+    int on = g_topOn.load(std::memory_order_relaxed);
+    if (on >= 0)
+        return on;
+    struct stat st;
+    const int value = stat("/data/switch-emu/dmem-top", &st) == 0 ? 1 : 0;
+    int expected = -1;
+    if (g_topOn.compare_exchange_strong(expected, value, std::memory_order_relaxed))
+        heapLog("[dolphin] heap: 1.1.0 dmem-top %s\n",
+                value ? "ON (opt-in flag file dmem-top): emulated DRAM, overflow heaps and large vectors take "
+                        "direct memory from the top, the GPU from the bottom"
+                      : "off (default; opt-in: flag file dmem-top): first-fit from the bottom, as before");
+    return g_topOn.load(std::memory_order_relaxed);
+}
+
+// sceKernelAllocateDirectMemory(0, total, ...) for a long-lived block, placed as high as it fits.
+int32_t allocDirectTop(size_t len, size_t align, int32_t type, off_t* phys_out) {
+    const off_t total = static_cast<off_t>(sceKernelGetDirectMemorySize());
+    if (dmemTopOn() > 0 && len > 0 && static_cast<off_t>(len) <= total && total >= TOP_BAND) {
+        const int cls = len <= 2 * MB ? 0 : 1;
+        // Small blocks search exactly one band (a 2 MiB-aligned chunk never straddles two); bigger
+        // ones a window that overlaps the next band by their size, so any free run is in one window.
+        const off_t window = cls == 0 ? TOP_BAND
+                                      : TOP_BAND + ((static_cast<off_t>(len) + TOP_BAND - 1) / TOP_BAND) * TOP_BAND;
+        const unsigned bands = static_cast<unsigned>(total / TOP_BAND);
+        unsigned k = (g_topTick.fetch_add(1, std::memory_order_relaxed) & 31) == 0
+                         ? 0
+                         : g_topHint[cls].load(std::memory_order_relaxed);
+        if (k >= bands)
+            k = 0;
+        for (; k < bands; k++) {
+            const off_t hi = total - static_cast<off_t>(k) * TOP_BAND;
+            const off_t lo = hi > window ? hi - window : 0;
+            g_topCalls.fetch_add(1, std::memory_order_relaxed);
+            const int32_t r = sceKernelAllocateDirectMemory(lo, hi, len, align, type, phys_out);
+            if (r == 0) {
+                g_topHint[cls].store(k, std::memory_order_relaxed);
+                g_topPlaced.fetch_add(1, std::memory_order_relaxed);
+                g_topBytes.fetch_add(len, std::memory_order_relaxed);
+                long long low = g_topLowest.load(std::memory_order_relaxed);
+                while ((low < 0 || *phys_out < low) &&
+                       !g_topLowest.compare_exchange_weak(low, *phys_out, std::memory_order_relaxed)) {
+                }
+                return 0;
+            }
+            if (r != DMEM_NO_MEMORY) {
+                // Not the semantics assumed (a range the kernel refuses?): the old way from now on.
+                g_topError.store(r, std::memory_order_relaxed);
+                g_topOn.store(0, std::memory_order_relaxed);
+                break;
+            }
+            if (lo == 0)
+                break;
+        }
+    }
+    g_topFallbacks.fetch_add(1, std::memory_order_relaxed);
+    return sceKernelAllocateDirectMemory(0, total, len, align, type, phys_out);
+}
+
 // Whether `size` more bytes of direct memory can go to the host heap: it fits in a free range
 // and DMEM_RESERVE stays free for the emulated DRAM and the GPU.
 bool dmemAllows(size_t size, size_t total, size_t largest) {
@@ -472,9 +588,14 @@ bool dmemAllows(size_t size, size_t total, size_t largest) {
 }
 
 // Maps `size` bytes of direct memory; on any failure gives back what it took.
-void* mapDirect(size_t size, off_t* phys_out, const char* what) {
+// 1.1.0 dmem-top: `top` for long-lived mappings (overflow heaps); short-lived ones (huge blocks)
+// stay first-fit from the bottom with the GPU's.
+void* mapDirect(size_t size, off_t* phys_out, const char* what, bool top = false) {
     off_t phys = 0;
-    if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, DMEM_GRANULE, 0, &phys) != 0)
+    const int32_t got = top ? allocDirectTop(size, DMEM_GRANULE, 0, &phys)
+                            : sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size, DMEM_GRANULE, 0,
+                                                            &phys);
+    if (got != 0)
         return nullptr;
     // A hint well above 0x200000000, where the kernel library puts its own objects.
     void* base = reinterpret_cast<void*>(0x1800000000ull);
@@ -494,7 +615,7 @@ void* mapDirect(size_t size, off_t* phys_out, const char* what) {
 // Maps `size` bytes of direct memory as a new dlmalloc heap; on any failure gives back what it took.
 mspace mapOverflowHeap(size_t size, uintptr_t* base_out, off_t* phys_out = nullptr) {
     off_t phys = 0;
-    void* base = mapDirect(size, &phys, "overflow heap");
+    void* base = mapDirect(size, &phys, "overflow heap", true);
     if (!base)
         return nullptr;
     mspace msp = create_mspace_with_base(base, size, 1);
@@ -712,7 +833,7 @@ bool regrowLocked(size_t want, size_t total, size_t largest, int count) {
             if (rule < 0)
                 continue;
             off_t phys = 0;
-            if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), s, DMEM_GRANULE, 0, &phys) != 0)
+            if (allocDirectTop(s, DMEM_GRANULE, 0, &phys) != 0)  // 1.1.0 dmem-top: long-lived, from the top
                 continue;
             const uintptr_t at = ext.end;
             if (!mapAtEnd(at, s, phys, ext.holeReserved)) {
@@ -744,6 +865,7 @@ bool regrowLocked(size_t want, size_t total, size_t largest, int count) {
             const size_t heaps = g_overflowTotal.fetch_add(s, std::memory_order_relaxed) + s;
             g_regrowCount++;
             g_regrowBytes += s;
+            g_lastRegrowMs = nowMs();
             if (rule != 0)
                 g_heapShort.fetch_add(1, std::memory_order_relaxed);  // as for a low-reserve / last-resort step
             if (g_regrowCount <= 16 || (g_regrowCount & 63) == 0)
@@ -926,10 +1048,15 @@ bool growOverflow(unsigned gen, size_t need) {
     return msp != nullptr;
 }
 
+// Callers pass block starts (what malloc returned). 1.1.0: a huge / mid-size block starts 2 MiB
+// aligned (mapDirect's alignment), so other pointers skip the slot scan - account() runs this on
+// every malloc and free, and with heap-mid-map a block may be live most of the time.
 int findHuge(const void* p) {
     if (g_hugeLive.load(std::memory_order_acquire) == 0)
         return -1;
     const uintptr_t address = reinterpret_cast<uintptr_t>(p);
+    if ((address & (DMEM_GRANULE - 1)) != 0 && !g_hugeUnaligned.load(std::memory_order_relaxed))
+        return -1;
     for (int i = 0; i < MAX_HUGE_BLOCKS; i++) {
         const uintptr_t base = g_huge[i].base.load(std::memory_order_acquire);
         if (base && address >= base && address < base + g_huge[i].size.load(std::memory_order_relaxed))
@@ -944,12 +1071,18 @@ size_t hugeUsable(int i, const void* p) {
 }
 
 // A mapping of its own for one huge allocation (see above), if direct memory allows.
-void* hugeAlloc(size_t size, size_t alignment, bool zero) {
+// mid (1.1.0 heap-mid-map): an 8-64 MiB request, under its own rule and slot limit (see MID_SLOTS).
+void* hugeAlloc(size_t size, size_t alignment, bool zero, bool mid = false) {
     if (t_growing || alignment > DMEM_GRANULE || size > (size_t(4) << 30))
         return nullptr;
     const size_t len = (size + DMEM_GRANULE - 1) & ~(DMEM_GRANULE - 1);
     lockGrowth();
-    t_growing = true;
+    t_growing = true;  // before midMapOn's first log line: allocations nested in it just fail
+    if (mid && (midMapOn() <= 0 || g_midLive.load(std::memory_order_relaxed) >= MID_SLOTS)) {
+        t_growing = false;
+        unlockGrowth();
+        return nullptr;
+    }
     size_t largest = 0;
     const size_t total = freeDirectMemory(&largest);
     int slot = -1;
@@ -959,16 +1092,34 @@ void* hugeAlloc(size_t size, size_t alignment, bool zero) {
     }
     void* base = nullptr;
     off_t phys = 0;
-    if (slot >= 0 && dmemAllows(len, total, largest))
-        base = mapDirect(len, &phys, "huge block");
+    const bool allowed = mid ? largest >= len && total >= len + DMEM_LAST_RESORT_FLOOR : dmemAllows(len, total, largest);
+    if (slot >= 0 && allowed)
+        base = mapDirect(len, &phys, mid ? "mid-size block" : "huge block");
     if (base) {
+        if (reinterpret_cast<uintptr_t>(base) & (DMEM_GRANULE - 1))
+            g_hugeUnaligned.store(true, std::memory_order_relaxed);
         g_huge[slot].size.store(len, std::memory_order_relaxed);
         g_huge[slot].phys.store(phys, std::memory_order_relaxed);
+        g_huge[slot].mid.store(mid, std::memory_order_relaxed);
         g_huge[slot].base.store(reinterpret_cast<uintptr_t>(base), std::memory_order_release);
         g_hugeLive.fetch_add(1, std::memory_order_release);
         g_hugeTotal.fetch_add(len, std::memory_order_relaxed);
     }
-    if (g_hugeLogs < 16) {
+    if (mid) {
+        if (base) {
+            g_midLive.fetch_add(1, std::memory_order_relaxed);
+            g_midTotal.fetch_add(len, std::memory_order_relaxed);
+            g_midMaps.fetch_add(1, std::memory_order_relaxed);
+            g_midBytes.fetch_add(len, std::memory_order_relaxed);
+        } else {
+            g_midRefused.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (g_midLogs.fetch_add(1, std::memory_order_relaxed) < 8)
+            heapLog("[dolphin] heap: 1.1.0 heap-mid-map: %s for %zu bytes (direct memory free %zu MiB, largest "
+                    "block %zu MiB%s)\n",
+                    base ? "own mapping" : "no mapping, the heaps grow instead", size, total / MB, largest / MB,
+                    slot < 0 ? ", no free slot" : "");
+    } else if (g_hugeLogs < 16) {
         g_hugeLogs++;
         if (base)
             heapLog("[dolphin] heap: %zu MiB of direct memory at %p for one allocation of %zu bytes, given back "
@@ -988,15 +1139,23 @@ void* hugeAlloc(size_t size, size_t alignment, bool zero) {
 
 void hugeFree(int i) {
     uintptr_t base = g_huge[i].base.load(std::memory_order_acquire);
-    if (!base || !g_huge[i].base.compare_exchange_strong(base, 0, std::memory_order_acq_rel))
-        return;  // freed twice: the first one won
+    if (!base)
+        return;
+    // Read before the slot is released (1.1.0: after it, hugeAlloc may already reuse the slot).
     const size_t len = g_huge[i].size.load(std::memory_order_relaxed);
     const off_t phys = g_huge[i].phys.load(std::memory_order_relaxed);
+    const bool mid = g_huge[i].mid.load(std::memory_order_relaxed);
+    if (!g_huge[i].base.compare_exchange_strong(base, 0, std::memory_order_acq_rel))
+        return;  // freed twice: the first one won
     sceKernelMunmap(reinterpret_cast<void*>(base), len);
     sceKernelReleaseDirectMemory(phys, len);
     g_hugeTotal.fetch_sub(len, std::memory_order_relaxed);
+    if (mid) {
+        g_midTotal.fetch_sub(len, std::memory_order_relaxed);
+        g_midLive.fetch_sub(1, std::memory_order_relaxed);
+    }
     g_hugeLive.fetch_sub(1, std::memory_order_release);
-    if (g_hugeFreeLogs.fetch_add(1, std::memory_order_relaxed) < 16)
+    if (!mid && g_hugeFreeLogs.fetch_add(1, std::memory_order_relaxed) < 16)
         heapLog("[dolphin] heap: freed: %zu MiB of direct memory at %p given back\n", len / MB,
                 reinterpret_cast<void*>(base));
 }
@@ -1018,6 +1177,10 @@ void* fromOverflow(size_t size, size_t alignment, bool zero, Alloc alloc) {
         }
         if (need >= HUGE_REQUEST)
             return hugeAlloc(size, alignment, zero);
+        // 1.1.0 heap-mid-map: an 8-64 MiB block gets a mapping of its own before the heaps grow.
+        if (round == 0 && need >= MID_REQUEST)
+            if (void* p = hugeAlloc(size, alignment, zero, true))
+                return p;
         if (round == 2 || !growOverflow(gen, need))
             return nullptr;
     }
@@ -1453,6 +1616,101 @@ void account(const void* p, long long sign) {
         g_overflow_used.fetch_add(size, std::memory_order_relaxed);
 }
 
+// 1.1.0 jit-arena (agent AO; default on, /data/switch-emu/jit-arena-off turns it off): a small-block
+// cache per thread, used only while that thread's JIT compiles a block. dynarmic calls
+// ps4_heap_jit_scope(1/0) around translate + optimise + emit (a64/a32_interface.cpp GetBlock). TotK's
+// open world spends ~40% of the time in compile storms, and there malloc/free plus the contended
+// dlmalloc spin lock (sched_yield system calls) were ~15-20% of the compile time: Xbyak's forward-jump
+// label nodes (opJmp / LabelManager::define_inner), the std::function of every memory access's slow
+// path (EmitMemoryRead/Write, EmitVAddrLookup), the EmitContext vectors, IR::Block::Reset. Those are
+// freed and allocated again for every block, from the three core threads and the GPU thread at once.
+// Inside the scope a free of a block up to JC_CLASSES * 16 bytes puts it on this thread's list for its
+// usable size, and a malloc of that size class takes one back without touching dlmalloc. A cached block
+// is an ordinary dlmalloc chunk that simply stays allocated (and counted in account(), as it was) while
+// it waits, so it is exactly a block malloc could have returned; free, realloc and usable_size work on
+// it as on any other, from any thread. Outside the scope nothing changes. At most JC_MAX_BYTES per
+// thread; given back at thread exit. Off with heap-check (that wants every call checked).
+constexpr size_t JC_GRAIN = 16;
+constexpr size_t JC_CLASSES = 64;  // usable sizes 16 .. 1024 bytes
+constexpr unsigned JC_MAX_PER_CLASS = 256;
+constexpr size_t JC_MAX_BYTES = 256 * 1024;
+struct JitCache {
+    void* head[JC_CLASSES + 1];
+    unsigned count[JC_CLASSES + 1];
+    size_t bytes;
+    unsigned long long hits, misses;
+    bool reported;
+};
+// The cache while this thread is inside a compile scope, else null (one TLS read in malloc/free).
+__attribute__((tls_model("initial-exec"))) thread_local JitCache* t_jitActive = nullptr;
+__attribute__((tls_model("initial-exec"))) thread_local JitCache* t_jitCache = nullptr;
+__attribute__((tls_model("initial-exec"))) thread_local int t_jitDepth = 0;
+std::atomic<int> g_jitArena{-1};  // -1 not read yet, 0 off, 1 on
+
+bool jitArenaOn() {
+    int on = g_jitArena.load(std::memory_order_acquire);
+    if (on >= 0)
+        return on != 0;
+    struct stat st;
+    const bool off = stat("/data/switch-emu/jit-arena-off", &st) == 0;
+    on = (!off && !g_heapCheck) ? 1 : 0;
+    int expected = -1;
+    if (g_jitArena.compare_exchange_strong(expected, on, std::memory_order_acq_rel))
+        heapLog("[dolphin] heap: 1.1.0 jit-arena %s\n",
+                on ? "on (small-block cache per thread while the JIT compiles; flag file jit-arena-off)"
+                   : off ? "off (flag file jit-arena-off)" : "off (heap-check)");
+    return g_jitArena.load(std::memory_order_acquire) != 0;
+}
+
+inline void* jitCachePop(JitCache* jc, size_t size) {
+    const size_t c = size == 0 ? 1 : (size + JC_GRAIN - 1) / JC_GRAIN;
+    if (c > JC_CLASSES)
+        return nullptr;
+    void* const p = jc->head[c];
+    if (!p) {
+        jc->misses++;
+        return nullptr;
+    }
+    jc->head[c] = *static_cast<void**>(p);
+    jc->count[c]--;
+    jc->bytes -= c * JC_GRAIN;
+    jc->hits++;
+    return p;
+}
+
+// ptr is a live block of one of the heaps (the caller checked).
+inline bool jitCachePush(JitCache* jc, void* ptr) {
+    const size_t c = mspace_usable_size(ptr) / JC_GRAIN;  // serves requests up to c * 16 bytes
+    if (c == 0 || c > JC_CLASSES || jc->count[c] >= JC_MAX_PER_CLASS || jc->bytes + c * JC_GRAIN > JC_MAX_BYTES)
+        return false;
+    *static_cast<void**>(ptr) = jc->head[c];
+    jc->head[c] = ptr;
+    jc->count[c]++;
+    jc->bytes += c * JC_GRAIN;
+    return true;
+}
+
+}  // namespace
+
+extern "C" void __wrap_free(void* ptr);  // below
+extern "C" void* __wrap_calloc(size_t nelem, size_t size);
+
+namespace {
+
+// Thread exit (__cxa_thread_atexit_impl): the cached blocks go back to dlmalloc.
+void jitCacheRelease(void* p) {
+    auto* jc = static_cast<JitCache*>(p);
+    t_jitActive = nullptr;
+    t_jitCache = nullptr;
+    for (size_t c = 0; c <= JC_CLASSES; c++) {
+        while (void* b = jc->head[c]) {
+            jc->head[c] = *static_cast<void**>(b);
+            __wrap_free(b);
+        }
+    }
+    __wrap_free(jc);
+}
+
 }  // namespace
 
 extern "C" {
@@ -1503,8 +1761,30 @@ unsigned long long ps4_heap_trim(int urgent) {
     const long long now = nowMs();
     static long long lastPeriodic = 0, lastLog = 0;
     static unsigned long long sinceLogBytes = 0, sinceLogRuns = 0;
+    // 1.1.0 heap-trim-short (agent AP; default on, /data/switch-emu/heap-trim-short-off turns it off):
+    // while the largest free block of direct memory is under 256 MiB, the periodic trim keeps 16 MiB
+    // free only in the newest heap (the one new blocks try first) and 2 MiB in the others, gives back
+    // pieces from 2 MiB, and waits 10 s after growth instead of 30. TotK dev6 had 9-10 small overflow
+    // heaps: 16 MiB kept in each held up to ~150 MiB. Not within 60 s of a regrow (no trim/regrow
+    // cycle: a regrow means the heaps really wanted that memory back).
+    static int shortFlag = -1;  // under g_growLock
+    if (shortFlag < 0 && g_trimFlag) {
+        struct stat st;
+        shortFlag = stat("/data/switch-emu/heap-trim-short-off", &st) == 0 ? 0 : 1;
+        heapLog("[dolphin] heap: 1.1.0 heap-trim-short %s\n",
+                shortFlag ? "on (default; off: heap-trim-short-off): below 256 MiB in the largest free block the "
+                            "periodic trim keeps 2 MiB in older heaps, 16 in the newest"
+                          : "off (heap-trim-short-off)");
+    }
+    bool shortMode = false;
+    if (!urgent && shortFlag > 0 && g_trimFlag && !g_trimBroken && g_trimPeriodicFlag && now - lastPeriodic >= 5000 &&
+        now - g_lastGrowMs >= 10000 && now - g_lastRegrowMs >= 60000) {
+        size_t largest = 0;
+        freeDirectMemory(&largest);
+        shortMode = largest < 256 * MB;
+    }
     if (!g_trimFlag || g_trimBroken || (!urgent && !g_trimPeriodicFlag) ||
-        (!urgent && (now - lastPeriodic < 5000 || now - g_lastGrowMs < 30000))) {
+        (!urgent && (now - lastPeriodic < 5000 || (!shortMode && now - g_lastGrowMs < 30000)))) {
         unlockGrowth();
         return 0;
     }
@@ -1513,11 +1793,12 @@ unsigned long long ps4_heap_trim(int urgent) {
     t_growing = true;
     const int count = g_overflowCount.load(std::memory_order_relaxed);
     const size_t keep = urgent ? 2 * MB : 16 * MB;
-    const size_t minRelease = urgent ? DMEM_GRANULE : 8 * MB;
+    const size_t minRelease = urgent || shortMode ? DMEM_GRANULE : 8 * MB;
     size_t given = 0;
     int heaps = 0;
     for (int i = count - 1; i >= 0; i--) {
-        if (const size_t g = trimHeapLocked(i, keep, minRelease)) {
+        const size_t keepHere = shortMode && i != count - 1 ? 2 * MB : keep;
+        if (const size_t g = trimHeapLocked(i, keepHere, minRelease)) {
             given += g;
             heaps++;
         }
@@ -1532,9 +1813,9 @@ unsigned long long ps4_heap_trim(int urgent) {
         size_t largest = 0;
         const size_t total = freeDirectMemory(&largest);
         // Two lines: heapLog cuts at 255 characters.
-        heapLog("[dolphin] heap: 0.8.2 heap-trim (%s): gave back %zu MiB from %d heaps (%llu runs %llu MiB since the "
+        heapLog("[dolphin] heap: 0.8.2 heap-trim (%s%s): gave back %zu MiB from %d heaps (%llu runs %llu MiB since the "
                 "last line); overflow heaps %zu MiB mapped, %lld MiB in use\n",
-                urgent ? "GPU short" : "periodic", given / MB, heaps, sinceLogRuns, sinceLogBytes / MB,
+                urgent ? "GPU short" : "periodic", shortMode ? ", 1.1.0 short" : "", given / MB, heaps, sinceLogRuns, sinceLogBytes / MB,
                 g_overflowTotal.load(std::memory_order_relaxed) / MB,
                 g_overflow_used.load(std::memory_order_relaxed) / (long long)MB);
         heapLog("[dolphin] heap: 0.8.2 heap-trim: direct memory free %zu MiB, largest %zu; credit %zu MiB, "
@@ -1548,6 +1829,73 @@ unsigned long long ps4_heap_trim(int urgent) {
     t_growing = false;
     unlockGrowth();
     return given;
+}
+
+// 1.1.0 dmem-top (see allocDirectTop): direct memory for a long-lived block, placed as high as it
+// fits (common/host_memory.cpp DRAM chunks, common/sparse_large_vector.cpp). Same arguments and
+// result as sceKernelAllocateDirectMemory(0, total, len, align, type, phys_out). Signal-safe.
+int32_t ps4_dmem_alloc_top(size_t len, size_t align, int32_t type, off_t* phys_out) {
+    return allocDirectTop(len, align, type, phys_out);
+}
+
+// 1.1.0 dmem-top / heap-mid-map report (yuzu.cpp, every 30 s): what was placed where, and the free
+// blocks with their offsets - with the policy working, the largest one sits between the GPU's
+// memory (bottom) and the DRAM / heaps (top). Two lines (heapLog cuts at 255 characters).
+void ps4_dmem_top_report(const char* why) {
+    struct Span {
+        off_t start, end;
+    };
+    struct Free {
+        off_t at;
+        size_t size;
+    };
+    Span spans[32];
+    Free best[4] = {};
+    int depth = 0, blocks = 0;
+    size_t total = 0;
+    spans[depth++] = Span{0, static_cast<off_t>(sceKernelGetDirectMemorySize())};
+    for (int calls = 0; depth > 0 && calls < 64; calls++) {
+        const Span s = spans[--depth];
+        if (s.end - s.start < static_cast<off_t>(DMEM_GRANULE))
+            continue;
+        off_t at = 0;
+        size_t size = 0;
+        if (sceKernelAvailableDirectMemorySize(s.start, s.end, DMEM_GRANULE, &at, &size) != 0 || size == 0)
+            continue;
+        if (at < s.start || at + static_cast<off_t>(size) > s.end)
+            break;
+        total += size;
+        blocks++;
+        for (int i = 0; i < 4; i++) {
+            if (size > best[i].size) {
+                for (int j = 3; j > i; j--)
+                    best[j] = best[j - 1];
+                best[i] = Free{at, size};
+                break;
+            }
+        }
+        if (depth + 2 <= 32) {
+            spans[depth++] = Span{s.start, at};
+            spans[depth++] = Span{at + static_cast<off_t>(size), s.end};
+        }
+    }
+    const long long lowest = g_topLowest.load(std::memory_order_relaxed);
+    heapLog("[dolphin] heap: 1.1.0 dmem-top (%s): %s; %llu blocks %llu MiB placed from the top (lowest at %lld MiB), "
+            "%llu kernel calls, %llu bottom-first (off/none fit)%s\n",
+            why ? why : "", g_topOn.load(std::memory_order_relaxed) > 0 ? "on" : "off",
+            g_topPlaced.load(std::memory_order_relaxed), g_topBytes.load(std::memory_order_relaxed) / MB,
+            lowest < 0 ? -1ll : static_cast<long long>(lowest / static_cast<off_t>(MB)),
+            g_topCalls.load(std::memory_order_relaxed), g_topFallbacks.load(std::memory_order_relaxed),
+            g_topError.load(std::memory_order_relaxed) ? " - kernel refused a band, policy stopped" : "");
+    heapLog("[dolphin] heap: 1.1.0 dmem-top: free %zu MiB in %d blocks; largest at MiB %lld+%zu, %lld+%zu, %lld+%zu, "
+            "%lld+%zu; heap-mid-map %llu maps %llu MiB, %d live %zu MiB, %llu refused\n",
+            total / MB, blocks, static_cast<long long>(best[0].at / static_cast<off_t>(MB)), best[0].size / MB,
+            static_cast<long long>(best[1].at / static_cast<off_t>(MB)), best[1].size / MB,
+            static_cast<long long>(best[2].at / static_cast<off_t>(MB)), best[2].size / MB,
+            static_cast<long long>(best[3].at / static_cast<off_t>(MB)), best[3].size / MB,
+            g_midMaps.load(std::memory_order_relaxed), g_midBytes.load(std::memory_order_relaxed) / MB,
+            g_midLive.load(std::memory_order_relaxed), g_midTotal.load(std::memory_order_relaxed) / MB,
+            g_midRefused.load(std::memory_order_relaxed));
 }
 
 // How full the app's heaps are, in bytes (see account()).
@@ -1645,6 +1993,11 @@ void ps4_heap_census_dump(const char* why) {
 }
 
 void* __wrap_malloc(size_t size) {
+    // 1.1.0 jit-arena: inside a JIT compile scope, a block this thread freed there (see JitCache).
+    if (JitCache* const jc = t_jitActive) {
+        if (void* const cached = jitCachePop(jc, size))
+            return cached;
+    }
     const void* const caller = __builtin_return_address(0);
     HEAP_DEBUG_ENTER("malloc", caller);
     mspace const arena = threadArena();
@@ -1677,6 +2030,9 @@ void __wrap_free(void* ptr) {
         }
         return;
     }
+    // 1.1.0 jit-arena: inside a JIT compile scope, small blocks wait for this thread's next malloc.
+    if (JitCache* const jc = t_jitActive; jc && jitCachePush(jc, ptr))
+        return;
     account(ptr, -1);
     mspace_free(getHeap(), ptr);
 }
@@ -1818,6 +2174,40 @@ void ps4_heap_private_arena(const char* name) {
         pthread_setspecific(g_arenaKey, t_arena);
     heapLog("[dolphin] heap: private %zu MiB arena for '%s'%s\n", ARENA_SIZE / MB, name,
             t_arena ? "" : " FAILED");
+}
+
+// 1.1.0 jit-arena (see JitCache): dynarmic's GetBlock calls this with 1 before it translates a block
+// and with 0 after it emitted it (nesting allowed). The first call on a thread creates its cache.
+int __cxa_thread_atexit_impl(void (*dtor)(void*), void* obj, void* dso_symbol);  // below
+void ps4_heap_jit_scope(int enter) {
+    if (!enter) {
+        if (t_jitDepth > 0 && --t_jitDepth == 0)
+            t_jitActive = nullptr;
+        return;
+    }
+    if (t_jitDepth++ > 0)
+        return;
+    JitCache* jc = t_jitCache;
+    if (!jc) {
+        if (!jitArenaOn())
+            return;
+        jc = static_cast<JitCache*>(__wrap_calloc(1, sizeof(JitCache)));
+        if (!jc)
+            return;
+        if (__cxa_thread_atexit_impl(jitCacheRelease, jc, nullptr) != 0) {
+            __wrap_free(jc);
+            return;
+        }
+        t_jitCache = jc;
+    }
+    // One line per thread once it has done 1M small mallocs in scopes: is the cache doing its job?
+    if (!jc->reported && jc->hits + jc->misses >= (1ull << 20)) {
+        jc->reported = true;
+        heapLog("[dolphin] heap: jit-arena: a JIT thread served %llu of %llu small mallocs from its cache "
+                "(%zu KiB cached now)\n",
+                jc->hits, jc->hits + jc->misses, jc->bytes / 1024);
+    }
+    t_jitActive = jc;
 }
 
 // posix_memalign and aligned_alloc in libc.a are built on __memalign.

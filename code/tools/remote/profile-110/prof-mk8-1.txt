@@ -1,0 +1,12 @@
+id prof-mk8-1
+log 1.1.0 profile: Mario Kart 8 Deluxe [0100152000022000][v0].nsp, 10 min in game
+flag profiler-on on
+launch Mario Kart 8 Deluxe [0100152000022000][v0].nsp
+wait 120
+screenshot prof-mk8-1-in
+wait 300
+screenshot prof-mk8-1-5
+wait 300
+screenshot prof-mk8-1-10
+quit
+flag profiler-on off

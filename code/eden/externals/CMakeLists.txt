@@ -263,7 +263,8 @@ if (OPENORBIS)
         ps4sup/ps4_username.cpp
         ps4sup/edition.cpp # 0.8.0 (agent F)
         ps4sup/updater.cpp ps4sup/update_crypto.cpp
-        ps4sup/ps4_text.cpp ps4sup/first_boot.cpp) # 0.9.0 (agent Y): languages, fonts, first-boot setup
+        ps4sup/ps4_text.cpp ps4sup/first_boot.cpp # 0.9.0 (agent Y): languages, fonts, first-boot setup
+        ps4sup/diagnosis.cpp) # 1.1.0 (agent BC): opt-in diagnosis reports
     target_include_directories(ps4sup PUBLIC ./ps4sup)
     # 0.9.0 (agent Y): the launcher's text shaping (HarfBuzz, MIT, one-file build) and rasterizing
     # (stb_truetype); the system language (SceSystemService).
@@ -279,8 +280,10 @@ if (OPENORBIS)
     target_link_libraries(ps4sup PUBLIC SceImeDialog SceCommonDialog)
     # The heap (malloc wrappers) uses thread_local; with emulated TLS those are allocated through
     # malloc itself and would recurse. Native TLS, as DolphinPS4 runs it on hardware.
+    # 1.1.0 (agent AY, emutls-fast): emutls.c keeps each thread's emulated-TLS array in a native
+    # thread_local; built with emulated TLS that read would call __emutls_get_address itself.
     set_source_files_properties(ps4sup/dps4/ps4_runtime.cpp ps4sup/dps4/ps4_dlmalloc.c
-        ps4sup/crashlog.cpp PROPERTIES COMPILE_OPTIONS "-fno-emulated-tls")
+        ps4sup/crashlog.cpp ps4sup/emutls.c PROPERTIES COMPILE_OPTIONS "-fno-emulated-tls")
 endif()
 
 if (NOT TARGET RenderDoc::API)

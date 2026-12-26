@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <map>
 #include <bit>
@@ -22,6 +23,7 @@
 #include "dynarmic/interface/A32/config.h"
 #include "dynarmic/interface/A64/config.h"
 #include "dynarmic/interface/optimization_flags.h"
+#include "dynarmic/common/ps4_codegen_flags.h"
 #include "dynarmic/common/safe_ops.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
@@ -495,6 +497,14 @@ static void ReplaceUsesWith(IR::Inst& inst, bool is_32_bit, u64 value) {
     }
 }
 
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+// 1.1.0 (agent BA), host tests only: how many GetX reads jit-getset-wx forwarded.
+static std::atomic<unsigned long long> g_ps4_ba_wx{0};
+extern "C" unsigned long long dynarmic_ps4_ba_wx() {
+    return g_ps4_ba_wx.load();
+}
+#endif
+
 static void A64GetSetElimination(IR::Block& block) {
     using Iterator = IR::Block::iterator;
 
@@ -529,7 +539,8 @@ static void A64GetSetElimination(IR::Block& block) {
         info.set_instruction_present = true;
         info.last_set_instruction = set_inst;
     };
-    const auto do_get = [&block](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
+    const bool wx = CodegenGetSetWX();
+    const auto do_get = [&block, wx](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
         if (!info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
             get_inst->ReplaceUsesWith(info.register_value);
         } else if (!info.register_value.IsEmpty()
@@ -544,6 +555,22 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
             }
+        } else if (wx && info.set_instruction_present && !info.register_value.IsEmpty()
+            && tracking_type == TrackingType::X
+            && info.tracking_type == TrackingType::W) {
+            // 1.1.0 jit-getset-wx (common/ps4_codegen_flags.h): SetW r1 -> GetX r1 reads the
+            // written word zero-extended (a W write zeroes bits 63:32). Only after a set: a tracked
+            // GetW says nothing about the upper half.
+            if (info.register_value.IsImmediate()) {
+                ReplaceUsesWith(*get_inst, false, u64(u32(info.register_value.GetImmediateAsU64())));
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
+            }
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+            g_ps4_ba_wx++;
+#endif
         } else {
             info = {};
             info.register_value = IR::Value(&*get_inst);

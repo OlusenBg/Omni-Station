@@ -323,6 +323,10 @@ private:
     std::mutex reserve_mutex;
     std::mutex queue_mutex;
     std::condition_variable_any event_cv;
+    // 1.1.0 gpu-wake-trim (video_core/ps4_wake_trim.h): threads waiting on event_cv, guarded by
+    // queue_mutex. Worker: waits for work. GPU thread (WaitWorker): waits for an empty queue.
+    u32 ps4_worker_waiters = 0;
+    u32 ps4_gpu_waiters = 0;
     std::jthread worker_thread;
 
     std::chrono::steady_clock::duration frame_interval{};

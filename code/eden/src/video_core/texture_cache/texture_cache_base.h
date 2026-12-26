@@ -23,6 +23,7 @@
 #include <queue>
 
 #include "common/common_types.h"
+#include "common/ps4_fast_lock.h"
 #include "common/hash.h"
 #include "common/literals.h"
 #include "common/lru_cache.h"
@@ -159,8 +160,17 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
 public:
     explicit TextureCache(Runtime&, Tegra::MaxwellDeviceMemoryManager&);
 
+#ifdef __OPENORBIS__
+    ~TextureCache();
+#endif
+
     /// Notify the cache that a new frame has been queued
     void TickFrame();
+
+    /// PS4 1.1.0 alloc-guard (texture_cache/ps4_memory.h): at the start of a draw or compute dispatch,
+    /// before any view is gathered: runs the guard when the allocation path flagged memory pressure.
+    /// One relaxed atomic load when it didn't (and off the PS4 nothing at all).
+    void PS4AllocPressurePoint();
 
     /// Return a constant reference to the given image view id
     [[nodiscard]] const ImageView& GetImageView(ImageViewId id) const noexcept;
@@ -271,7 +281,7 @@ public:
     /// Prepare an image to be used
     void PrepareImage(ImageId image_id, bool is_modification, bool invalidate);
 
-    std::recursive_mutex mutex;
+    Common::PS4FastRecursiveMutex mutex; // 1.1.0 gpu-fast-lock (std::recursive_mutex with gpu-fast-lock-off)
 
 private:
     /// Iterate over all page indices in a range
@@ -436,6 +446,16 @@ private:
 #ifdef __OPENORBIS__
     /// 0.5.0 tex-astc-chunked: big ASTC arrays decoded in layer ranges (texture_cache.h).
     bool QueueAsyncDecodeChunked(Image& image, ImageId image_id);
+    /// 1.1.0 staging-split (texture_cache/ps4_staging_split.h): uploads and downloads over 8 MiB
+    /// in chunks of at most 8 MiB. Upload result: 0 not split (use the whole-buffer path), 1 done,
+    /// 2 a chunk got no staging memory (only with try_oom; its size in failed_bytes).
+    int PS4SplitUpload(Image& image, bool try_oom, size_t& failed_bytes);
+    /// The decoded bytes of an async decode (packed layout `copies`) in chunks; false: not split.
+    bool PS4SplitUploadHost(Image& image, std::span<const u8> data, std::span<const BufferImageCopy> copies);
+    /// A synchronous download (Finish, then into guest memory) in chunks; false: not split.
+    bool PS4SplitDownload(Image& image);
+    /// Biggest staging request a texture upload of `image` makes (the chunk size when split).
+    size_t PS4UploadRequestBytes(const Image& image) const;
 #endif
 
     /// PS4 0.3.0 (texture_cache/ps4_memory.h): low-memory guard between draws, memory report.
@@ -445,6 +465,10 @@ private:
     /// (textures used in the last N frames / T ms are kept; s64 so "none" is -1).
     void PS4Guard2(u64 now_ms);
     s64 PS4EvictableTick(u64 min_frames, u64 min_ms) const;
+    /// PS4 1.1.0 alloc-guard: the guard run itself, and the drain (wait for the GPU, then destroy what
+    /// the destruction rings hold and free idle staging buffers and spare VMA blocks; oom-drain too).
+    void PS4AllocGuardRun();
+    void PS4DrainDeferred();
     void TickAsyncDecode();
 
     void QueueAsyncUnswizzle(Image& image, ImageId image_id);

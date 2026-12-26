@@ -7,6 +7,12 @@
 #include <cstring>
 #include <string_view>
 #include <vector>
+#ifdef __OPENORBIS__
+#include <atomic>
+#include <cstdio>
+#include <ctime>
+#include <sys/stat.h>
+#endif
 
 #include "common/assert.h"
 #include "common/logging.h"
@@ -25,9 +31,108 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 }
 
+#ifdef __OPENORBIS__
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* line); // externals/ps4sup/crashlog.cpp
+#endif
+
 namespace FFmpeg {
 
 namespace {
+
+#ifdef __OPENORBIS__
+// PS4 1.1.0 (agent AI, measurement only; TotK's opening movie showed ~20 of ~30 fps and the
+// picture fell behind the audio): frames decoded and shown, and the time spent in the decoder
+// (send + receive, on the NVDEC thread), reported every 10 s from whichever video thread passes.
+// Nothing is reported while no video plays (no calls).
+struct VideoStats {
+    std::atomic<u64> decoded{0}, shown{0}, decode_ns{0}, window_start_ns{0};
+    std::atomic<u64> vic_calls{0}, vic_ns{0}; // 1.1.0 (agent AL): Vic::Execute wall time
+};
+VideoStats g_video;
+
+// PS4 1.1.0 video-fast-decode (agent AL; default on, off: flag file video-fast-decode-off).
+// TotK's opening movie (VP9) took 35-54 ms per frame in libavcodec on one Jaguar core, so only
+// ~20 of its ~30 frames a second were shown and the picture fell behind the real-time audio.
+// On: 2 decoder threads, frame threading preferred (slice threading as the fallback), plus
+// FLAG2_FAST and skip_loop_filter = NONREF (both used by H.264 only, VP8 honours the loop-filter
+// skip too; VP9 has neither knob). No AV_CODEC_FLAG_LOW_DELAY: libavcodec turns frame threading
+// off when it is set. Frame threading adds one frame of delay (the VIC shows frame N-1 while N
+// decodes); the FrameQueue hands out the oldest frame anyway, so the pairing is unchanged.
+// The worker threads are made inside avcodec_open2 on the Host1x_NVDEC thread, so they inherit
+// its cores (4-5 with core-pin on, common/thread.cpp) and never land on the CPUCore cores 0-2.
+// Threads only exist if libavcodec was built with them (externals/ffmpeg/CMakeLists.txt); without,
+// libavcodec quietly uses 1 thread and the boot trace says so. Off: 1 thread, no other options
+// (the 1.0.0 behaviour: thread_count 0 = auto was 1 thread without thread support).
+constexpr int kFastDecodeThreads = 2; // cores 4-5: more threads than cores would only add switching
+bool FastDecodeOn() {
+    static const bool on = [] {
+        struct stat st;
+        return stat("/data/switch-emu/video-fast-decode-off", &st) != 0;
+    }();
+    return on;
+}
+
+// One line per decoder open (max 16 per session): which options are active, and what libavcodec
+// actually did with the thread request.
+void TraceDecoderOpen(const AVCodecContext* ctx, const char* name) {
+    static std::atomic<int> lines{0};
+    if (!ps4_boot_trace || lines.fetch_add(1, std::memory_order_relaxed) >= 16) {
+        return;
+    }
+    const bool on = FastDecodeOn();
+    const int type = ctx->active_thread_type;
+    const char* threading = (type & FF_THREAD_FRAME) ? "frame" : (type & FF_THREAD_SLICE) ? "slice" : "none";
+    char line[320];
+    std::snprintf(line, sizeof(line),
+                  "video: 1.1.0 video-fast-decode %s (flag file video-fast-decode-off): decoder %s, "
+                  "threads %d (%s threading, asked %d)%s, flag2_fast %s, skip_loop_filter %s",
+                  on ? "on" : "off", name ? name : "?", ctx->thread_count, threading,
+                  on ? kFastDecodeThreads : 1,
+                  on && type == 0 ? " - libavcodec built without thread support" : "",
+                  (ctx->flags2 & AV_CODEC_FLAG2_FAST) ? "on" : "off",
+                  ctx->skip_loop_filter >= AVDISCARD_ALL      ? "all"
+                  : ctx->skip_loop_filter >= AVDISCARD_NONREF ? "nonref (h264/vp8 only)"
+                                                              : "off");
+    ps4_boot_trace(line);
+}
+
+u64 VideoNowNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return u64(ts.tv_sec) * 1000000000ULL + u64(ts.tv_nsec);
+}
+
+void MaybeReportVideo(u64 now) {
+    u64 start = g_video.window_start_ns.load(std::memory_order_relaxed);
+    if (start == 0) {
+        g_video.window_start_ns.compare_exchange_strong(start, now, std::memory_order_relaxed);
+        return;
+    }
+    if (now - start < 10000000000ULL ||
+        !g_video.window_start_ns.compare_exchange_strong(start, now, std::memory_order_relaxed)) {
+        return; // not yet, or another video thread reports this window
+    }
+    const u64 decoded = g_video.decoded.exchange(0, std::memory_order_relaxed);
+    const u64 shown = g_video.shown.exchange(0, std::memory_order_relaxed);
+    const u64 ns = g_video.decode_ns.exchange(0, std::memory_order_relaxed);
+    const u64 vic_calls = g_video.vic_calls.exchange(0, std::memory_order_relaxed);
+    const u64 vic_ns = g_video.vic_ns.exchange(0, std::memory_order_relaxed);
+    if ((decoded == 0 && shown == 0) || !ps4_boot_trace) {
+        return;
+    }
+    // "avg decode" = time the NVDEC thread spends in libavcodec per decoded frame. With frame
+    // threading that is the wait for the previous frame, i.e. the per-frame cost the guest sees.
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "video: decoded %llu / shown %llu frames in %.1f s (%.1f / %.1f per s), avg decode %.2f ms, "
+                  "avg vic %.2f ms (%llu runs)",
+                  (unsigned long long)decoded, (unsigned long long)shown, double(now - start) / 1e9,
+                  double(decoded) * 1e9 / double(now - start), double(shown) * 1e9 / double(now - start),
+                  decoded ? double(ns) / double(decoded) / 1e6 : 0.0,
+                  vic_calls ? double(vic_ns) / double(vic_calls) / 1e6 : 0.0, (unsigned long long)vic_calls);
+    ps4_boot_trace(line);
+}
+#endif
 
 constexpr AVPixelFormat PreferredGpuFormat = AV_PIX_FMT_NV12;
 constexpr AVPixelFormat PreferredCpuFormat = AV_PIX_FMT_YUV420P;
@@ -283,8 +388,21 @@ bool HardwareContext::InitializeWithType(AVHWDeviceType type) {
 DecoderContext::DecoderContext(const Decoder& decoder) : m_decoder{decoder} {
     m_codec_context = avcodec_alloc_context3(m_decoder.GetCodec());
     av_opt_set(m_codec_context->priv_data, "tune", "zerolatency", 0);
+#ifdef __OPENORBIS__
+    // 1.1.0 video-fast-decode (see FastDecodeOn above).
+    if (FastDecodeOn()) {
+        m_codec_context->thread_count = kFastDecodeThreads;
+        m_codec_context->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        m_codec_context->flags2 |= AV_CODEC_FLAG2_FAST;
+        m_codec_context->skip_loop_filter = AVDISCARD_NONREF;
+    } else {
+        m_codec_context->thread_count = 1;
+        m_codec_context->thread_type &= ~FF_THREAD_FRAME;
+    }
+#else
     m_codec_context->thread_count = 0;
     m_codec_context->thread_type &= ~FF_THREAD_FRAME;
+#endif
 #if defined(__ANDROID__)
     m_codec_context->flags |= AV_CODEC_FLAG_LOW_DELAY;
     m_codec_context->flags2 |= AV_CODEC_FLAG2_FAST;
@@ -321,6 +439,9 @@ bool DecoderContext::OpenContext(const Decoder& decoder, std::span<const u8> ext
     }
 
     LOG_INFO(HW_GPU, "Using decoder {}", decoder.GetCodec()->name);
+#ifdef __OPENORBIS__
+    TraceDecoderOpen(m_codec_context, decoder.GetCodec()->name);
+#endif
 
     return true;
 }
@@ -453,9 +574,18 @@ bool DecodeApi::SendPacket(std::span<const u8> packet_data, const FrameOffsets& 
     ++m_next_pts;
     // A packet the decoder refused (e.g. out of memory for its frame) produces no frame: queueing
     // its offsets anyway would hand every later frame the offsets of the one before it.
+#ifdef __OPENORBIS__
+    const u64 send_start = VideoNowNs();
+    const bool sent = m_decoder_context->SendPacket(packet);
+    g_video.decode_ns.fetch_add(VideoNowNs() - send_start, std::memory_order_relaxed);
+    if (!sent) {
+        return false;
+    }
+#else
     if (!m_decoder_context->SendPacket(packet)) {
         return false;
     }
+#endif
     if (!offsets.hidden) {
         m_pending_offsets.push(offsets);
     }
@@ -463,7 +593,18 @@ bool DecodeApi::SendPacket(std::span<const u8> packet_data, const FrameOffsets& 
 }
 
 std::optional<DecodeApi::DecodedFrame> DecodeApi::ReceiveFrame() {
+#ifdef __OPENORBIS__
+    const u64 receive_start = VideoNowNs();
     auto frame = m_decoder_context->ReceiveFrame();
+    const u64 receive_end = VideoNowNs();
+    g_video.decode_ns.fetch_add(receive_end - receive_start, std::memory_order_relaxed);
+    if (frame) {
+        g_video.decoded.fetch_add(1, std::memory_order_relaxed);
+    }
+    MaybeReportVideo(receive_end);
+#else
+    auto frame = m_decoder_context->ReceiveFrame();
+#endif
     if (!frame) {
         return std::nullopt;
     }
@@ -473,6 +614,28 @@ std::optional<DecodeApi::DecodedFrame> DecodeApi::ReceiveFrame() {
         m_pending_offsets.pop();
     }
     return DecodedFrame{std::move(frame), offsets};
+}
+
+void NoteVideoFrameShown() {
+#ifdef __OPENORBIS__
+    g_video.shown.fetch_add(1, std::memory_order_relaxed);
+    MaybeReportVideo(VideoNowNs());
+#endif
+}
+
+u64 VideoTimerNs() {
+#ifdef __OPENORBIS__
+    return VideoNowNs();
+#else
+    return 0;
+#endif
+}
+
+void NoteVicRun([[maybe_unused]] u64 start_ns) {
+#ifdef __OPENORBIS__
+    g_video.vic_ns.fetch_add(VideoNowNs() - start_ns, std::memory_order_relaxed);
+    g_video.vic_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
 }
 
 }

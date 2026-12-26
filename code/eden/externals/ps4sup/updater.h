@@ -25,4 +25,10 @@ bool ps4_updater_tick(uint32_t pressed);
 void ps4_updater_check_now();
 // That row's value ("v0.7.0", "Checking...", "v1.0.1 available", ...).
 const char* ps4_updater_settings_value();
+// 1.1.0 (agent BC): one HTTPS POST of a JSON body over the updater's libSceHttp code (diagnosis.cpp's
+// reports). timeout_s: seconds per step (resolve, connect, send, receive). https:// only unless
+// allow_plain (a dev test URL: http://, or file:// which writes the body to that file). Blocks: call
+// it from a background thread. Returns the HTTP status, 0 if there was no answer (error: why).
+int ps4_http_post_json(const char* url, const char* body, size_t size, int timeout_s, bool allow_plain, char* error,
+                       size_t error_size);
 }

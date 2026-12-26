@@ -38,6 +38,11 @@ struct TranslationOptions {
     /// If this is false, we treat the instruction as a NOP.
     /// If this is true, we emit an ExceptionRaised instruction.
     bool hook_hint_instructions = true;
+
+    /// 1.1.0 jit-follow-b: an unconditional `b` to a target in the block's first guest page that is
+    /// not yet part of the block continues the block there (IR::Block::GuestSpanBegin/End then give
+    /// the guest span the block covers).
+    bool follow_unconditional_branches = false;
 };
 
 /**

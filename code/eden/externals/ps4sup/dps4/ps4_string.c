@@ -13,6 +13,8 @@
 #include <emmintrin.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 
 #define PS4_STRING __attribute__((no_builtin, used))
 
@@ -66,6 +68,79 @@ PS4_STRING int bcmp(const void* a, const void* b, size_t n)
   return memcmp(a, b, n);
 }
 
+// 1.1.0 memcpy-128 (agent AY; default on, flag file /data/switch-emu/memcpy-128-off; host builds:
+// EDEN_MEMCPY_128_OFF=1). With -march=btver2 clang merges the old bulk loop's two 16-byte loads and
+// stores into one 32-byte AVX load + store (vmovups ymm), and Jaguar splits those into two 128-bit
+// halves at a reciprocal throughput of 2 each: llvm-mca -mcpu=btver2 gives 4.0 cycles per 32 bytes.
+// This loop copies 64 bytes per iteration with 128-bit loads and aligned stores that can't be
+// merged back (see copy_bulk128): 2.75 cycles per 32 bytes in the same model (~1.45x for copies that fit in the cache; small copies <= 32 bytes and memory-bound large
+// copies don't change). Same bytes written, same head/tail handling, same non-overlap rule.
+static int g_memcpy128 = -1;  // -1 not read yet, 0 off, 1 on
+
+static __attribute__((noinline)) int memcpy128_resolve(void)
+{
+  // Nested calls while the flag file is read (stat may copy memory) use the old loop.
+  static int resolving = 0;
+  if (__atomic_exchange_n(&resolving, 1, __ATOMIC_ACQ_REL))
+    return 0;
+#ifdef __OPENORBIS__
+  struct stat st;
+  const int on = stat("/data/switch-emu/memcpy-128-off", &st) == 0 ? 0 : 1;
+#else
+  const char* e = getenv("EDEN_MEMCPY_128_OFF");
+  const int on = (e && e[0] == '1') ? 0 : 1;
+#endif
+  __atomic_store_n(&g_memcpy128, on, __ATOMIC_RELEASE);
+  return on;
+}
+
+// For the boot trace (crashlog.cpp): 1 = on, 0 = off.
+int ps4_memcpy128(void);
+int ps4_memcpy128(void)
+{
+  const int on = __atomic_load_n(&g_memcpy128, __ATOMIC_ACQUIRE);
+  return on >= 0 ? on : memcpy128_resolve();
+}
+
+// n > 32, ranges don't overlap. Each loaded vector passes through an empty asm statement ("+x":
+// the compiler must keep it in one 128-bit register), so no pair of loads or stores can be merged
+// into a 256-bit access, whatever the compiler version. Inlined into memcpy: no extra call.
+#define PS4_KEEP128(v) __asm__("" : "+x"(v))
+
+static inline __attribute__((always_inline)) void copy_bulk128(unsigned char* d, const unsigned char* s, size_t n)
+{
+  __m128i head = load16(s), tail0 = load16(s + n - 32), tail1 = load16(s + n - 16);
+  PS4_KEEP128(head);
+  PS4_KEEP128(tail0);
+  PS4_KEEP128(tail1);
+  // Aligned stores from the first 16-byte boundary after d (the head store covers the start, the
+  // two tail stores the last 32 bytes).
+  size_t i = 16 - ((uintptr_t)d & 15);
+  store16(d, head);
+  for (; i + 64 <= n; i += 64)
+  {
+    __m128i v0 = load16(s + i), v1 = load16(s + i + 16), v2 = load16(s + i + 32), v3 = load16(s + i + 48);
+    PS4_KEEP128(v0);
+    PS4_KEEP128(v1);
+    PS4_KEEP128(v2);
+    PS4_KEEP128(v3);
+    _mm_store_si128((__m128i*)(d + i), v0);
+    _mm_store_si128((__m128i*)(d + i + 16), v1);
+    _mm_store_si128((__m128i*)(d + i + 32), v2);
+    _mm_store_si128((__m128i*)(d + i + 48), v3);
+  }
+  if (i + 32 <= n)
+  {
+    __m128i v0 = load16(s + i), v1 = load16(s + i + 16);
+    PS4_KEEP128(v0);
+    PS4_KEEP128(v1);
+    _mm_store_si128((__m128i*)(d + i), v0);
+    _mm_store_si128((__m128i*)(d + i + 16), v1);
+  }
+  store16(d + n - 32, tail0);
+  store16(d + n - 16, tail1);
+}
+
 // Forward copy of non-overlapping ranges.
 static inline void copy_forward(unsigned char* d, const unsigned char* s, size_t n)
 {
@@ -100,6 +175,12 @@ static inline void copy_forward(unsigned char* d, const unsigned char* s, size_t
     const __m128i lo = load16(s), hi = load16(s + n - 16);
     store16(d, lo);
     store16(d + n - 16, hi);
+    return;
+  }
+  const int fast = __atomic_load_n(&g_memcpy128, __ATOMIC_RELAXED);
+  if (__builtin_expect(fast == 1, 1) || (fast < 0 && memcpy128_resolve()))
+  {
+    copy_bulk128(d, s, n);
     return;
   }
   const __m128i head = load16(s);

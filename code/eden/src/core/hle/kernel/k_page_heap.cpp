@@ -3,6 +3,12 @@
 
 #include "core/core.h"
 #include "core/hle/kernel/k_page_heap.h"
+#ifdef __OPENORBIS__
+#include "core/device_memory.h"
+// 1.1.0 dram-decommit (common/host_memory.cpp): a range of emulated DRAM, as backing offsets, that
+// just became free here; its whole committed 2 MiB chunks go back to the PS4's direct memory.
+extern "C" __attribute__((weak)) void ps4_dram_free_range(unsigned long long offset, unsigned long long size);
+#endif
 
 namespace Kernel {
 
@@ -142,9 +148,27 @@ KPhysicalAddress KPageHeap::AllocateByRandom(s32 index, size_t num_pages, size_t
 }
 
 void KPageHeap::FreeBlock(KPhysicalAddress block, s32 index) {
+#ifdef __OPENORBIS__
+    // 1.1.0 dram-decommit (agent AM): the block that ends up free after coalescing (the last one
+    // pushed). From 2 MiB up it is whole chunks of emulated DRAM nobody owns any more. Callers
+    // hold the pool lock, so no allocation can take these pages before the chunks are given back.
+    KPhysicalAddress freed = block;
+    s32 freed_index = index;
+    do {
+        freed = block;
+        freed_index = index;
+        block = m_blocks[index++].PushBlock(block);
+    } while (block != 0);
+    const size_t freed_size = m_blocks[freed_index].GetSize();
+    if (ps4_dram_free_range && freed_size >= (size_t(2) << 20) &&
+        GetInteger(freed) >= Core::DramMemoryMap::Base) {
+        ps4_dram_free_range(GetInteger(freed) - Core::DramMemoryMap::Base, freed_size);
+    }
+#else
     do {
         block = m_blocks[index++].PushBlock(block);
     } while (block != 0);
+#endif
 }
 
 void KPageHeap::Free(KPhysicalAddress addr, size_t num_pages) {

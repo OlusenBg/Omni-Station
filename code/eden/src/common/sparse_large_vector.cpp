@@ -21,6 +21,8 @@
 #include <mutex>
 #include <vector>
 extern "C" __attribute__((weak)) void ps4_boot_trace(const char* stage); // externals/ps4sup/crashlog.cpp
+// 1.1.0 dmem-top (externals/ps4sup/dps4/ps4_runtime.cpp): long-lived direct memory from the top.
+extern "C" __attribute__((weak)) int32_t ps4_dmem_alloc_top(size_t len, size_t align, int32_t type, off_t* phys_out);
 #include <ranges>
 #include <csignal>
 #include <fcntl.h>
@@ -309,7 +311,11 @@ void* AllocateMemoryPages(std::size_t size) noexcept {
         off_t offset;
         int32_t res;
         size = (size + align - 1) / align * align;
-        if ((res = sceKernelAllocateDirectMemory(0, ORBIS_KERNEL_MAIN_DMEM_SIZE, size, align, ORBIS_KERNEL_WB_ONION, &offset)) == 0) {
+        // 1.1.0 dmem-top (opt-in; off = the same call as before): long-lived vectors from the top.
+        res = ps4_dmem_alloc_top ? ps4_dmem_alloc_top(size, align, ORBIS_KERNEL_WB_ONION, &offset)
+                                 : sceKernelAllocateDirectMemory(0, ORBIS_KERNEL_MAIN_DMEM_SIZE, size, align,
+                                                                 ORBIS_KERNEL_WB_ONION, &offset);
+        if (res == 0) {
             if ((res = sceKernelMapDirectMemory(&base, size, ORBIS_KERNEL_PROT_CPU_READ | ORBIS_KERNEL_PROT_CPU_WRITE, 0, offset, size)) == 0) {
                 if ((res = sceKernelMprotect(base, size, VM_PROT_ALL)) == 0 && base != nullptr) {
                     // Direct memory is handed out with whatever the last user left in it (seen on

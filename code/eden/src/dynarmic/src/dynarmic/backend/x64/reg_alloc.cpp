@@ -221,6 +221,16 @@ void RegAlloc::RegisterPseudoOperation(const IR::Inst* inst) noexcept {
     }
 }
 
+void RegAlloc::ConsumeArgumentsOf(const IR::Inst* inst) noexcept {
+    for (size_t i = 0; i < inst->NumArgs(); i++) {
+        auto const arg = inst->GetArg(i);
+        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+            if (auto const loc = ValueLocation(arg.GetInst()))
+                LocInfo(*loc).AddArgReference();
+        }
+    }
+}
+
 Xbyak::Reg64 RegAlloc::UseScratchGpr(BlockOfCode& code, Argument& arg) noexcept {
     ASSERT(!arg.allocated);
     arg.allocated = true;
@@ -469,6 +479,37 @@ HostLoc RegAlloc::SelectARegister(std::bitset<32> desired_locations) const noexc
 }
 
 std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const noexcept {
+    if (!loc_hint)
+        return ValueLocationScan(value);
+    // 1.1.0 (agent AV) jit-loc-hint: the location this value was last seen in, if it still holds it
+    // (a value is never in two locations: same answer as the scan, which is ~96 small-vector finds).
+    const size_t slot = LocHintSlot(value);
+    std::optional<HostLoc> result;
+    if (loc_hint_inst[slot] == value && hostloc_info[loc_hint_loc[slot]].ContainsValue(value)) {
+        result = HostLoc(loc_hint_loc[slot]);
+    } else {
+        result = ValueLocationScan(value);
+        if (result) {
+            loc_hint_inst[slot] = value;
+            loc_hint_loc[slot] = u8(*result);
+        }
+    }
+#ifdef DYNARMIC_VERIFY_LOC_HINT
+    if (result != ValueLocationScan(value)) {
+        std::fprintf(stderr, "jit-loc-hint: hint and scan disagree\n");
+        std::abort();
+    }
+    for (size_t i = 0; result && i < hostloc_info.size(); i++) {
+        if (i != size_t(*result) && hostloc_info[i].ContainsValue(value)) {
+            std::fprintf(stderr, "jit-loc-hint: value in two locations (%zu, %zu)\n", size_t(*result), i);
+            std::abort();
+        }
+    }
+#endif
+    return result;
+}
+
+std::optional<HostLoc> RegAlloc::ValueLocationScan(const IR::Inst* value) const noexcept {
     for (size_t i = 0; i < hostloc_info.size(); i++)
         if (hostloc_info[i].ContainsValue(value)) {
             //for (size_t j = 0; j < hostloc_info.size(); ++j)
@@ -483,6 +524,11 @@ void RegAlloc::DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, HostLoc ho
     // debug builds only now.
     DEBUG_ASSERT(!ValueLocation(def_inst) && "def_inst has already been defined");
     LocInfo(host_loc).AddValue(host_loc, def_inst);
+    if (loc_hint) {  // jit-loc-hint: its first use finds it without a scan
+        const size_t slot = LocHintSlot(def_inst);
+        loc_hint_inst[slot] = def_inst;
+        loc_hint_loc[slot] = u8(host_loc);
+    }
     DEBUG_ASSERT(*ValueLocation(def_inst) == host_loc);
 }
 

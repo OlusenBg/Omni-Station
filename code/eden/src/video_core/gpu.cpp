@@ -35,6 +35,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
+#include "video_core/ps4_wake_trim.h"
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
 
@@ -131,6 +132,7 @@ struct GPU::Impl {
         std::unique_lock lck{sync_request_mutex};
         const u64 fence = ++last_sync_fence;
         sync_requests.emplace_back(std::forward<Func>(action));
+        sync_requests_queued.fetch_add(1, std::memory_order_release); // 1.1.0 gpu-wake-trim
         return fence;
     }
 
@@ -152,10 +154,17 @@ struct GPU::Impl {
 
     /// Tick pending requests within the GPU.
     void TickWork() {
+        // 1.1.0 gpu-wake-trim (video_core/ps4_wake_trim.h): runs after every draw, and the list is
+        // almost always empty - skip the libkernel mutex pair then. A request queued right after
+        // this load is run by the GPUTickCommand its requester pushes next (TickGPU).
+        if (VideoCommon::GpuWakeTrimEnabled() && sync_requests_queued.load(std::memory_order_acquire) == 0) {
+            return;
+        }
         std::unique_lock lck{sync_request_mutex};
         while (!sync_requests.empty()) {
             auto request = std::move(sync_requests.front());
             sync_requests.pop_front();
+            sync_requests_queued.fetch_sub(1, std::memory_order_relaxed);
             sync_request_mutex.unlock();
             request();
             current_sync_fence.fetch_add(1, std::memory_order_release);
@@ -328,6 +337,7 @@ struct GPU::Impl {
     std::list<std::function<void()>> sync_requests;
     std::atomic<u64> current_sync_fence{};
     u64 last_sync_fence{};
+    std::atomic<u64> sync_requests_queued{}; // 1.1.0 gpu-wake-trim: entries in sync_requests
     std::mutex sync_request_mutex;
     std::condition_variable sync_request_cv;
 

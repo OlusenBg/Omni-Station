@@ -17,11 +17,6 @@
 
 namespace Dynarmic::IR {
 
-Value::Value(Inst* value)
-        : type(Type::Opaque) {
-    inner.inst = value;
-}
-
 Value::Value(A32::Reg value)
         : type(Type::A32Reg) {
     inner.imm_a32regref = value;
@@ -88,35 +83,8 @@ Value Value::EmptyNZCVImmediateMarker() {
     return result;
 }
 
-/// @brief ?
-bool Value::IsIdentity() const noexcept {
-    if (type == Type::Opaque)
-        return inner.inst->GetOpcode() == Opcode::Identity;
-    return false;
-}
-
-bool Value::IsEmpty() const noexcept {
-    return type == Type::Void;
-}
-
-bool Value::IsImmediate() const noexcept {
-    IR::Type current_type = type;
-    IR::Inst const* current_inst = inner.inst;
-    while (current_type == Type::Opaque && current_inst->GetOpcode() == Opcode::Identity) {
-        Value const& arg = current_inst->GetArg(0);
-        current_type = arg.type;
-        current_inst = arg.inner.inst;
-    }
-    return current_type != Type::Opaque;
-}
-
-Type Value::GetType() const noexcept {
-    if (IsIdentity())
-        return inner.inst->GetArg(0).GetType();
-    if (type == Type::Opaque)
-        return inner.inst->GetType();
-    return type;
-}
+// IsIdentity, IsEmpty, IsImmediate, GetType, GetInst and Value(Inst*): inline (value.h /
+// microinstruction.h), 1.1.0 agent AV.
 
 A32::Reg Value::GetA32RegRef() const {
     ASSERT(type == Type::A32Reg);
@@ -136,11 +104,6 @@ A64::Reg Value::GetA64RegRef() const {
 A64::Vec Value::GetA64VecRef() const {
     ASSERT(type == Type::A64Vec);
     return inner.imm_a64vecref;
-}
-
-Inst* Value::GetInst() const {
-    ASSERT(type == Type::Opaque);
-    return inner.inst;
 }
 
 Inst* Value::GetInstRecursive() const {

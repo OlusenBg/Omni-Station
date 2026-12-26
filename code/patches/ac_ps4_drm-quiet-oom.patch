@@ -1,0 +1,110 @@
+--- a/port/mesa/ac_ps4_drm.c	2026-12-25 20:12:39.625347122 -0500
++++ b/port/mesa/ac_ps4_drm.c	2026-12-25 20:13:50.277505666 -0500
+@@ -274,6 +274,44 @@
+       write(fd, line, strlen(line));
+ }
+ 
++/* ps4-switch-emu 1.1.0 (agent AO, patches/ac_ps4_drm-quiet-oom.patch): quieter buffer allocation
++ * failures. Each failure wrote 6 lines: ac_drm_bo_alloc's "direct memory failed", then
++ * radv_amdgpu_bo.c's 4-line "Failed to allocate a buffer" (fprintf) and its "-> error_bo_alloc"
++ * trace. Each ps4_log is a kernel debug print plus a write to radv-ps4.log, several ms on the GPU
++ * thread, and under memory pressure the failures come in bursts (TotK: gpu-oom-relief retrying the
++ * 171 MiB texture array, VMA trying dedicated allocations; ~2 ms/s over a session, all of it in the
++ * hitches). Now the first PS4_ALLOC_FAIL_FULL failures are logged in full as before, then one line
++ * per PS4_ALLOC_FAIL_EVERY failures with the running count. Flag file /data/switch-emu/radv-alloc-log:
++ * every failure in full (the old behaviour). Read once, when the device is created. Successful
++ * allocations were never logged (PS4_VERBOSE stops after the first 64 memory operations). */
++#define PS4_ALLOC_FAIL_FULL 16
++#define PS4_ALLOC_FAIL_EVERY 64
++static int ps4_opt_alloc_log = -1; /* -1 not read yet (= off) */
++static unsigned ps4_alloc_failures;
++/* Lines of the current quiet failure still to drop: radv_amdgpu_bo.c's "radv/amdgpu:" lines and
++ * its "-> error_bo_alloc" trace (4 + 1). A global, not per thread: a race between two threads can
++ * only drop or keep one of these same lines. Any failure logged in full resets it. */
++static int ps4_alloc_quiet_lines;
++extern void ps4_boot_trace(const char *line) __attribute__((weak)); /* the app's boot trace */
++static int ps4_flag_file(const char *name);
++
++static void
++ps4_read_alloc_log_opt(void)
++{
++   if (__atomic_load_n(&ps4_opt_alloc_log, __ATOMIC_ACQUIRE) >= 0)
++      return;
++   const int on = ps4_flag_file("radv-alloc-log");
++   __atomic_store_n(&ps4_opt_alloc_log, on, __ATOMIC_RELEASE);
++   char line[200];
++   snprintf(line, sizeof(line),
++            "radv/ps4: 1.1.0 allocation failure log: %s (flag file radv-alloc-log)\n",
++            on ? "ON, every failure in full"
++               : "first 16 failures in full, then one line per 64 (default)");
++   ps4_log("%s", line);
++   if (ps4_boot_trace)
++      ps4_boot_trace(line);
++}
++
+ #undef fprintf
+ int
+ ac_ps4_fprintf(FILE *f, const char *fmt, ...)
+@@ -283,9 +321,14 @@
+    va_start(args, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+-   if (f == stderr || f == stdout)
++   if (f == stderr || f == stdout) {
++      if (__atomic_load_n(&ps4_alloc_quiet_lines, __ATOMIC_RELAXED) > 0 &&
++          strncmp(line, "radv/amdgpu:", 12) == 0) {
++         __atomic_sub_fetch(&ps4_alloc_quiet_lines, 1, __ATOMIC_RELAXED);
++         return n;
++      }
+       ps4_log("%s", line);
+-   else
++   } else
+       fputs(line, f);
+    return n;
+ }
+@@ -1072,6 +1115,7 @@
+    ps4_fault_dev = dev; /* the last device created is the one in use */
+    ps4_start_flight_recorder(dev);
+    ps4_log("radv/ps4: device initialized\n");
++   ps4_read_alloc_log_opt();
+    return 0;
+ 
+ fail:
+@@ -1149,8 +1193,22 @@
+                                         align, type, &bo->phys);
+    }
+    if (r) {
+-      ps4_log("radv/ps4: allocating %llu bytes of direct memory failed (%#x)\n",
+-              (unsigned long long)bo->size, r);
++      const unsigned k = __atomic_add_fetch(&ps4_alloc_failures, 1, __ATOMIC_RELAXED);
++      if (ps4_opt_alloc_log > 0 || k <= PS4_ALLOC_FAIL_FULL) {
++         __atomic_store_n(&ps4_alloc_quiet_lines, 0, __ATOMIC_RELAXED);
++         ps4_log("radv/ps4: allocating %llu bytes of direct memory failed (%#x)\n",
++                 (unsigned long long)bo->size, r);
++         if (k == PS4_ALLOC_FAIL_FULL && ps4_opt_alloc_log <= 0)
++            ps4_log("radv/ps4: %d allocation failures logged; from now on one line per %d "
++                    "(flag file radv-alloc-log logs every one)\n",
++                    PS4_ALLOC_FAIL_FULL, PS4_ALLOC_FAIL_EVERY);
++      } else {
++         __atomic_store_n(&ps4_alloc_quiet_lines, 5, __ATOMIC_RELAXED);
++         if (k % PS4_ALLOC_FAIL_EVERY == 0)
++            ps4_log("radv/ps4: allocating %llu bytes of direct memory failed (%#x) - %u failures "
++                    "so far, only every %dth is logged now\n",
++                    (unsigned long long)bo->size, r, k, PS4_ALLOC_FAIL_EVERY);
++      }
+       free(bo);
+       return -ENOMEM;
+    }
+@@ -3112,6 +3170,12 @@
+    va_start(args, fmt);
+    vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
++   /* 1.1.0: the last line of a quiet allocation failure (see ps4_alloc_quiet_lines). */
++   if (__atomic_load_n(&ps4_alloc_quiet_lines, __ATOMIC_RELAXED) > 0 &&
++       strstr(line, "-> error_bo_alloc")) {
++      __atomic_store_n(&ps4_alloc_quiet_lines, 0, __ATOMIC_RELAXED);
++      return;
++   }
+    ps4_log("%s", line);
+ }
+ 

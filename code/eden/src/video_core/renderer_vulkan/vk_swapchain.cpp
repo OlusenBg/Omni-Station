@@ -30,6 +30,7 @@
 #ifdef __OPENORBIS__
 #include <atomic>
 #include <unistd.h>
+#include <x86intrin.h>
 extern "C" {
 int32_t sceVideoOutOpen(int32_t user, int32_t bus, int32_t index, const void* param);
 int32_t sceVideoOutRegisterBuffers(int32_t handle, int32_t start, void* const* addresses, int32_t count,
@@ -38,6 +39,7 @@ int32_t sceVideoOutUnregisterBuffers(int32_t handle, int32_t set);
 int32_t sceVideoOutSubmitFlip(int32_t handle, int32_t index, uint32_t mode, int64_t arg);
 int32_t sceVideoOutGetFlipStatus(int32_t handle, void* status);
 int32_t sceVideoOutSetFlipRate(int32_t handle, int32_t rate);
+uint64_t sceKernelGetTscFrequency(void);
 // Mesa PS4 winsys (DolphinPS4 port/mesa/ac_ps4_drm.c): queues a VideoOut flip behind the GPU work
 // submitted so far.
 int ac_ps4_submit_flip(int video, unsigned buffer, unsigned mode, int64_t arg);
@@ -279,7 +281,14 @@ bool Swapchain::AcquireNextImage() {
     const auto wait_start = std::chrono::steady_clock::now();
     WaitForImageOffScreenPS4();
     image_index = (image_index + 1) % image_count;
-    scheduler.Wait(resource_ticks[image_index]);
+    if (!ps4_present_thread) {
+        scheduler.Wait(resource_ticks[image_index]);
+    } else if (const u64 tick = resource_ticks[image_index]; tick > 0 && tick < scheduler.CurrentTick()) {
+        // 1.1.0 (agent BF): on the VulkanPresent thread. Scheduler::Wait would Flush (GPU thread
+        // state) when the tick isn't flushed yet; only wait for a tick the GPU thread has flushed.
+        // (The image is also off screen already, and its last copy was queued before that flip.)
+        scheduler.GetMasterSemaphore().Wait(tick);
+    }
     g_ps4_gpu_wait_us.fetch_add(u64(std::chrono::duration_cast<std::chrono::microseconds>(
                                     std::chrono::steady_clock::now() - wait_start).count()),
                                 std::memory_order_relaxed);
@@ -732,6 +741,27 @@ void Swapchain::OverlayEndPS4() {
     if (overlay_shown >= 0)
         sceVideoOutSubmitFlip(g_ps4_video, overlay_shown, PS4FlipVsync, s64(ps4_flips));
     overlay_shown = overlay_spare = -1;
+}
+
+// 1.1.0 (agent BF) smooth-frames: how many of our flips are still waiting for the screen, and the
+// time to the next vblank from the last flip's time stamp (flips happen at vblanks, 59.94 Hz).
+Swapchain::FlipTimingPS4 Swapchain::FlipTimingNowPS4() const {
+    FlipTimingPS4 out{};
+    PS4FlipStatus status{};
+    if (g_ps4_video < 0 || sceVideoOutGetFlipStatus(g_ps4_video, &status) < 0)
+        return out;
+    const s64 shown = status.flip_arg;
+    out.pending = shown >= s64(ps4_flips) ? 0 : int(std::min<s64>(s64(ps4_flips) - shown, 1000));
+    static const u64 tsc_hz = sceKernelGetTscFrequency();
+    const u64 now = __rdtsc(); // the same counter the flip status stamps (sceKernelReadTsc)
+    if (tsc_hz > 1000000 && status.tsc != 0 && now >= status.tsc) {
+        const u64 since_us = (now - status.tsc) / (tsc_hz / 1000000);
+        if (since_us < 2000000) {
+            constexpr u64 kVblankUs = 16683; // 59.94 Hz
+            out.us_to_vblank = (long long)(kVblankUs - since_us % kVblankUs);
+        }
+    }
+    return out;
 }
 
 void Swapchain::WaitForImageOffScreenPS4() {

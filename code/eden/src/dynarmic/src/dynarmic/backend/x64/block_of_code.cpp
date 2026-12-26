@@ -42,6 +42,9 @@
 #include <cstdio>
 #include <utility>
 extern "C" __attribute__((weak)) void ps4_boot_trace(const char* line); // externals/ps4sup/crashlog.cpp
+// 1.1.0 (agent AG): the prelude (dispatcher, thunks) of each code cache, so the profiler can tell
+// dispatcher time from block time (externals/ps4sup/sampler.cpp; only addresses are kept).
+extern "C" __attribute__((weak)) void ps4_sampler_jit_prelude(const void* begin, const void* prelude_end);
 #endif
 
 namespace Dynarmic::Backend::X64 {
@@ -218,6 +221,10 @@ bool BlockOfCode::HasHostFeature(HostFeature feature) const noexcept {
 void BlockOfCode::PreludeComplete() {
     prelude_complete = true;
     code_begin = getCurr();
+#ifdef __OPENORBIS__
+    if (ps4_sampler_jit_prelude)
+        ps4_sampler_jit_prelude(getCode(), code_begin);
+#endif
     ClearCache();
     DisableWriting();
 }

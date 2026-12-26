@@ -42,6 +42,7 @@ extern "C" __attribute__((weak)) void ps4_sampler_jit_region(const void* begin, 
 extern "C" __attribute__((weak)) void ps4_sampler_jit_state(const void* state, unsigned lr_offset, int add);
 #endif
 #include "dynarmic/common/ps4_codegen_flags.h"
+#include "dynarmic/common/ps4_jit_heap_scope.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -80,6 +81,17 @@ static Optimization::PolyfillOptions GenPolyfillOptions(const BlockOfCode& code)
         .vector_multiply_widen = true,
     };
 }
+
+#if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
+/// 1.1.0 (agent AU) jit-stale-fault: the Jit::Impl (shared cache) running JIT code on this thread,
+/// set around RunCode/StepCode, for the fault handler (Impl::PS4FaultForget). Initial-exec TLS:
+/// read in the SIGSEGV handler, nothing allocated.
+__attribute__((tls_model("initial-exec"))) thread_local void* t_ps4_running_impl = nullptr;
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+// 1.1.0 (agent AV) host tests only: set by tests/A64/ps4_compile_bench.cpp to see every emitted block.
+void (*dynarmic_ps4_av_block_hook)(unsigned long long location, const void* entry, std::size_t size) = nullptr;
+#endif
+#endif
 
 struct Jit::Impl final {
 public:
@@ -188,8 +200,10 @@ public:
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
-        if (cache->shared)
+        if (cache->shared) {
             PS4Online();
+            t_ps4_running_impl = this; // jit-stale-fault
+        }
 #endif
         is_executing = true;
         // TODO: Check code alignment
@@ -204,8 +218,10 @@ public:
         }();
         const HaltReason hr = block_of_code.RunCode(&jit_state, current_code_ptr);
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
-        if (cache->shared)
+        if (cache->shared) {
+            t_ps4_running_impl = nullptr;
             PS4Offline();
+        }
 #endif
         PerformRequestedCacheInvalidation(hr);
         is_executing = false;
@@ -216,14 +232,18 @@ public:
         ASSERT(!is_executing);
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
-        if (cache->shared)
+        if (cache->shared) {
             PS4Online();
+            t_ps4_running_impl = this; // jit-stale-fault
+        }
 #endif
         is_executing = true;
         const HaltReason hr = block_of_code.StepCode(&jit_state, GetCurrentSingleStep());
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
-        if (cache->shared)
+        if (cache->shared) {
+            t_ps4_running_impl = nullptr;
             PS4Offline();
+        }
 #endif
         PerformRequestedCacheInvalidation(hr);
         is_executing = false;
@@ -356,7 +376,25 @@ public:
         return Common::DisassembleX64(p, p + size);
     }
 
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+    // 1.1.0 (agent AV) host tests only: look up / compile the block at the current PC, run nothing.
+    const void* PS4TestCompile() {
+        PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&jit_state.halt_reason)));
+        if (cache->shared)
+            PS4Online();
+        return GetBlock(GetCurrentLocation());
+    }
+#endif
+
 private:
+    A64::TranslationOptions PS4TranslationOptions() const {
+        A64::TranslationOptions options{conf.define_unpredictable_behaviour, conf.wall_clock_cntpct};
+        // 1.1.0 jit-follow-b (common/ps4_codegen_flags.h): not with cycle counting (block lengths
+        // set the tick granularity) nor with check_halt_on_memory_access (debugger; test reference).
+        options.follow_unconditional_branches = CodegenFollowB() && !conf.enable_cycle_counting && !conf.check_halt_on_memory_access;
+        return options;
+    }
+
     static CodePtr GetCurrentBlockThunk(void* thisptr) {
         Jit::Impl* this_ = static_cast<Jit::Impl*>(thisptr);
         return this_->GetCurrentBlock();
@@ -402,6 +440,7 @@ private:
             auto c = std::make_shared<Cache>(conf, std::move(rcb), JitStateInfo{jit_state}, jit, true, std::move(percore));
             c->vtable = *reinterpret_cast<const void* const*>(conf.callbacks);
             c->emitter.ps4_shared_mutex = &c->mutex;
+            c->emitter.ps4_fault_forget = &Impl::PS4FaultForget; // 1.1.0 jit-stale-fault (used if the flag is on)
             c->emitter.ps4_ring = true;
             PS4InitShared(*c);
             registry.push_back(c);
@@ -456,12 +495,14 @@ private:
         const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
         // LocationDescriptor ctor() does important ops (like tflags) do not skip
         auto const arch_descriptor = A64::LocationDescriptor{descriptor};
+        const PS4JitHeapScope ps4_heap_scope; // 1.1.0 jit-arena: until the block is emitted
         ir_block.Reset(arch_descriptor);
-        A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+        A64::Translate(ir_block, arch_descriptor, get_code, PS4TranslationOptions());
         Optimization::Optimize(ir_block, conf, polyfill_options);
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4 (host builds: tests)
         const auto bdesc = emitter.Emit(ir_block);
         PS4NoteCompile(descriptor, bdesc.size);
+        PS4TestBlockHook(descriptor, bdesc);
 #ifdef __OPENORBIS__
         if (ps4_jit_compile_stat)
             ps4_jit_compile_stat(__rdtsc() - compile_start);
@@ -559,6 +600,16 @@ private:
         if (c.shared)
             c.cycle_core_blocks[conf.processor_id & 3]++;
     }
+
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+    // 1.1.0 (agent AV) host tests only: every emitted block (tests/A64/ps4_compile_bench.cpp).
+    static void PS4TestBlockHook(IR::LocationDescriptor descriptor, const EmitX64::BlockDescriptor& bdesc) {
+        if (dynarmic_ps4_av_block_hook)
+            dynarmic_ps4_av_block_hook(descriptor.Value(), reinterpret_cast<const void*>(bdesc.entrypoint), bdesc.size);
+    }
+#else
+    static void PS4TestBlockHook(IR::LocationDescriptor, const EmitX64::BlockDescriptor&) {}
+#endif
 
     /// One cache cycle is over (`what`: the cache was cleared, or the ring went round once).
     void PS4CycleStats(const char* what) {
@@ -749,6 +800,22 @@ private:
         ps4_online.store(false, std::memory_order_release);
     }
 
+    /// 1.1.0 (agent AU) jit-stale-fault: from the fault handler (EmitX64::ps4_fault_forget), on the
+    /// thread of the core that faulted in block `descriptor`: clear this core's fast dispatch slot
+    /// for it and its RSB, so its next dispatch of the block goes through the lookup (PS4Drain, then
+    /// the current copy or a compile) instead of straight back into the copy that faulted. Only this
+    /// core's own tables, which only this thread uses; the log cursor is NOT advanced (the core may
+    /// still be inside the old copy - segment reuse must keep waiting for it).
+    static bool PS4FaultForget(const void* emitter, u64 descriptor) {
+        Impl* const impl = static_cast<Impl*>(t_ps4_running_impl);
+        if (impl == nullptr || static_cast<const void*>(&impl->emitter) != emitter)
+            return false;
+        if (!impl->ps4_fdt.empty())
+            impl->PS4FdtEntry(descriptor) = {};
+        impl->jit_state.ResetRSB();
+        return true;
+    }
+
     /// Under the lock: no other core can still hold anything dropped before log position `pos`.
     bool PS4OthersDrained(u64 pos) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -840,6 +907,7 @@ private:
 
     CodePtr PS4SharedCompile(IR::LocationDescriptor descriptor) {
         Cache& c = *cache;
+        const PS4JitHeapScope ps4_heap_scope; // 1.1.0 jit-arena
         for (;;) {
 #ifdef __OPENORBIS__
             const unsigned long long compile_start = __rdtsc();
@@ -849,7 +917,7 @@ private:
             const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
             auto const arch_descriptor = A64::LocationDescriptor{descriptor};
             ir_block.Reset(arch_descriptor);
-            A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+            A64::Translate(ir_block, arch_descriptor, get_code, PS4TranslationOptions());
             Optimization::Optimize(ir_block, conf, polyfill_options);
 
             std::unique_lock lk{c.mutex};
@@ -874,6 +942,7 @@ private:
             emitter.conf.callbacks = conf.callbacks; // Devirtualize reads the vtable through it
             const auto bdesc = emitter.Emit(ir_block);
             PS4NoteCompile(descriptor, bdesc.size);
+            PS4TestBlockHook(descriptor, bdesc);
 #ifdef __OPENORBIS__
             if (ps4_jit_compile_stat)
                 ps4_jit_compile_stat(__rdtsc() - compile_start);
@@ -1078,5 +1147,11 @@ bool Jit::IsExecuting() const {
 std::string Jit::Disassemble() const {
     return impl->Disassemble();
 }
+
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+const void* Jit::PS4TestCompile() {
+    return impl->PS4TestCompile();
+}
+#endif
 
 }  // namespace Dynarmic::A64

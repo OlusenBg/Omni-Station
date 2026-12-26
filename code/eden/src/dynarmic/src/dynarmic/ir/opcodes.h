@@ -8,14 +8,15 @@
 
 #pragma once
 
+#include <initializer_list>
+#include <iterator>
 #include <string>
 
 #include <fmt/format.h>
 #include "common/common_types.h"
+#include "dynarmic/ir/type.h"
 
 namespace Dynarmic::IR {
-
-enum class Type : u16;
 
 /// @brief The Opcodes of our intermediate representation.
 /// Type signatures for each opcode can be found in opcodes.inc
@@ -32,8 +33,60 @@ enum class Opcode {
 
 constexpr size_t OpcodeCount = static_cast<size_t>(Opcode::NUM_OPCODE);
 
-Type GetTypeOf(Opcode op) noexcept;
-size_t GetNumArgsOf(Opcode op) noexcept;
+// 1.1.0 (agent AV): the result type and argument count of every opcode as constant tables here, so
+// GetTypeOf / GetNumArgsOf inline (they were out-of-line calls into opcodes.cpp, the count read
+// through a std::vector, on every IR value query in the translator, the passes and the register
+// allocator - ~2% of a block compile on the PS4, more through their callers). Same values as the
+// Meta table in opcodes.cpp (GetArgTypeOf stays there).
+namespace OpcodeInfoTables {
+constexpr Type Void = Type::Void;
+constexpr Type A32Reg = Type::A32Reg;
+constexpr Type A32ExtReg = Type::A32ExtReg;
+constexpr Type A64Reg = Type::A64Reg;
+constexpr Type A64Vec = Type::A64Vec;
+constexpr Type Opaque = Type::Opaque;
+constexpr Type U1 = Type::U1;
+constexpr Type U8 = Type::U8;
+constexpr Type U16 = Type::U16;
+constexpr Type U32 = Type::U32;
+constexpr Type U64 = Type::U64;
+constexpr Type U128 = Type::U128;
+constexpr Type CoprocInfo = Type::CoprocInfo;
+constexpr Type NZCV = Type::NZCVFlags;
+constexpr Type Cond = Type::Cond;
+constexpr Type Table = Type::Table;
+constexpr Type AccType = Type::AccType;
+inline constexpr Type result_type[] = {
+#define OPCODE(name, type, ...) type,
+#define A32OPC(name, type, ...) type,
+#define A64OPC(name, type, ...) type,
+#include "./opcodes.inc"
+#undef OPCODE
+#undef A32OPC
+#undef A64OPC
+};
+inline constexpr u8 num_args[] = {
+#define OPCODE(name, type, ...) u8(std::initializer_list<Type>{__VA_ARGS__}.size()),
+#define A32OPC(name, type, ...) u8(std::initializer_list<Type>{__VA_ARGS__}.size()),
+#define A64OPC(name, type, ...) u8(std::initializer_list<Type>{__VA_ARGS__}.size()),
+#include "./opcodes.inc"
+#undef OPCODE
+#undef A32OPC
+#undef A64OPC
+};
+static_assert(std::size(result_type) == OpcodeCount && std::size(num_args) == OpcodeCount);
+}  // namespace OpcodeInfoTables
+
+/// @brief Get return type of an opcode
+inline Type GetTypeOf(Opcode op) noexcept {
+    return OpcodeInfoTables::result_type[size_t(op)];
+}
+
+/// @brief Get the number of arguments an opcode accepts
+inline size_t GetNumArgsOf(Opcode op) noexcept {
+    return OpcodeInfoTables::num_args[size_t(op)];
+}
+
 Type GetArgTypeOf(Opcode op, size_t arg_index) noexcept;
 std::string_view GetNameOf(Opcode op) noexcept;
 

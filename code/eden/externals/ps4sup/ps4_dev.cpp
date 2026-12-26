@@ -233,7 +233,41 @@ void WriteSkip(const Ident& id, const char* why, const char* file = kSkipFile) {
     }
 }
 
-enum State { kNone, kReady, kArriving, kSizeMismatch, kTooSmall, kPlainElf, kNotSelf, kSkipped };
+enum State { kNone, kReady, kArriving, kSizeMismatch, kTooSmall, kPlainElf, kNotSelf, kSkipped, kOlder };
+
+int CompareVersions(const char* a, const char* b);
+int CompareNumericVersions(const char* a, const char* b);
+
+// 1.1.0 (agent AF): info.txt's version is a real version ("1.1.0-dev1", "v0.9.0"), not a label
+// like ps4deploy.sh's default "dev-1225-101500" (that one can't be compared: it always runs).
+bool IsNumericVersion(const std::string& v) {
+    const size_t i = !v.empty() && (v[0] == 'v' || v[0] == 'V') ? 1 : 0;
+    return i < v.size() && v[i] >= '0' && v[i] <= '9';
+}
+
+// The dev build is strictly older than the installed package (1.0.0 installed over a 0.9.0-dev4
+// dev build left in the slot): skipped, so the installed version runs. An equal version still runs
+// (a dev rebuild of the installed version), and so does one with no version or a label.
+// 1.2.0 (agent BJ): only the numbers count here. "1.2.0-dev3" over an installed "1.2.0" runs (a dev
+// build of the installed release); the updater's order (a -suffix below its release) is unchanged.
+bool DevOlderThanInstalled(const std::string& dev_version, std::string* installed = nullptr) {
+    const std::string app = FirstLine("/app0/version.txt");
+    if (installed)
+        *installed = app;
+    return IsNumericVersion(dev_version) && IsNumericVersion(app) &&
+           CompareNumericVersions(dev_version.c_str(), app.c_str()) < 0;
+}
+
+// A dev build that runs only because the dev slot ignores the -suffix (the updater would call it
+// older): "1.2.0-dev3" over "1.2.0". For the boot trace.
+bool DevSameNumbersAsInstalled(const std::string& dev_version, std::string* installed = nullptr) {
+    const std::string app = FirstLine("/app0/version.txt");
+    if (installed)
+        *installed = app;
+    return IsNumericVersion(dev_version) && IsNumericVersion(app) &&
+           CompareNumericVersions(dev_version.c_str(), app.c_str()) == 0 &&
+           CompareVersions(dev_version.c_str(), app.c_str()) < 0;
+}
 
 // dev/eboot.bin: usable (kReady), or why not.
 State Check(Ident* out = nullptr) {
@@ -262,6 +296,8 @@ State Check(Ident* out = nullptr) {
     const Info info = ReadInfo();
     if (info.size >= 0 && info.size != (long long)st.st_size)
         return kSizeMismatch; // info.txt is for another upload (or this one is incomplete)
+    if (DevOlderThanInstalled(info.version))
+        return kOlder;
     Ident skip;
     if (ReadSkip(skip) && skip == id)
         return kSkipped;
@@ -278,6 +314,7 @@ const char* StateText(State s) {
     case kPlainElf: return "a plain ELF - upload the fake-signed eboot.bin (create-fself output)";
     case kNotSelf: return "not a SELF file";
     case kSkipped: return "skipped (L1 at start or a crash in its launcher)";
+    case kOlder: return "older than the installed version (rename or delete it)";
     }
     return "?";
 }
@@ -309,24 +346,37 @@ void MarkBad(const std::string& why) {
 
 // Semantic versions: "v1.2.3", "1.2.3", "1.2.3-dev1" (a pre-release, below 1.2.3). Missing parts
 // are 0; text that isn't a version counts as 0.0.0. <0, 0, >0 like strcmp.
-int CompareVersions(const char* a, const char* b) {
-    const auto parse = [](const char* s, long (&n)[3], const char*& pre) {
-        n[0] = n[1] = n[2] = 0;
-        while (*s == ' ')
+void ParseVersion(const char* s, long (&n)[3], const char*& pre) {
+    n[0] = n[1] = n[2] = 0;
+    while (*s == ' ')
+        s++;
+    if (*s == 'v' || *s == 'V')
+        s++;
+    for (int i = 0; i < 3 && *s >= '0' && *s <= '9'; i++) {
+        n[i] = strtol(s, const_cast<char**>(&s), 10);
+        if (*s == '.')
             s++;
-        if (*s == 'v' || *s == 'V')
-            s++;
-        for (int i = 0; i < 3 && *s >= '0' && *s <= '9'; i++) {
-            n[i] = strtol(s, const_cast<char**>(&s), 10);
-            if (*s == '.')
-                s++;
-        }
-        pre = *s == '-' ? s + 1 : "";
-    };
+    }
+    pre = *s == '-' ? s + 1 : "";
+}
+
+// Only M.m.p, any -suffix ignored ("1.2.0-dev3" == "1.2.0"). The dev slot's check.
+int CompareNumericVersions(const char* a, const char* b) {
     long x[3], y[3];
     const char *px = "", *py = "";
-    parse(a ? a : "", x, px);
-    parse(b ? b : "", y, py);
+    ParseVersion(a ? a : "", x, px);
+    ParseVersion(b ? b : "", y, py);
+    for (int i = 0; i < 3; i++)
+        if (x[i] != y[i])
+            return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+
+int CompareVersions(const char* a, const char* b) {
+    long x[3], y[3];
+    const char *px = "", *py = "";
+    ParseVersion(a ? a : "", x, px);
+    ParseVersion(b ? b : "", y, py);
     for (int i = 0; i < 3; i++)
         if (x[i] != y[i])
             return x[i] < y[i] ? -1 : 1;
@@ -665,9 +715,24 @@ void ps4_dev_startup(int argc, char** argv) {
                   "dev build)");
             return; // (the update slot is skipped too)
         }
+        {
+            std::string installed;
+            const std::string dev = ReadInfo().version;
+            const auto vee = [](const std::string& v) { return (v[0] == 'v' || v[0] == 'V' ? "" : "v") + v; };
+            if (DevSameNumbersAsInstalled(dev, &installed))
+                Trace(std::string(kDevEboot) + " is " + vee(dev) + ", same version numbers as the installed " +
+                      vee(installed) + ": runs (the dev slot ignores the -suffix)");
+        }
         if (ExecInto(kDevEboot))
             return;
         Trace("running the installed program instead");
+    } else if (s == kOlder) {
+        std::string installed;
+        const std::string dev = ReadInfo().version;
+        DevOlderThanInstalled(dev, &installed);
+        const auto vee = [](const std::string& v) { return (v[0] == 'v' || v[0] == 'V' ? "" : "v") + v; };
+        Trace(std::string(kDevEboot) + " is " + vee(dev) + ", older than the installed " + vee(installed) +
+              " (lower version numbers): skipped (rename or delete it)");
     } else if (s != kNone) {
         Trace(std::string("dev/eboot.bin not used: ") + StateText(s));
     }
@@ -822,6 +887,8 @@ void ps4_dev_settings_value(char* out, size_t size) {
             snprintf(out, size, "Skipped this session");
         else if (s == kArriving || s == kSizeMismatch)
             snprintf(out, size, "Arriving...");
+        else if (s == kOlder)
+            snprintf(out, size, "%s: older than installed (not used)", name.c_str());
         else
             snprintf(out, size, "Not usable (%s)", s == kPlainElf ? "plain ELF" : s == kTooSmall ? "too small" : "not a SELF");
     } else if (stat(kDevBad, &st) == 0) {

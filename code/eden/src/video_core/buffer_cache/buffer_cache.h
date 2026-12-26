@@ -15,6 +15,10 @@
 #include "video_core/guest_memory.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/texture_cache/util.h"
+#ifdef __OPENORBIS__
+#include "video_core/texture_cache/ps4_memory.h"
+#include "video_core/texture_cache/ps4_staging_split.h"
+#endif
 
 namespace VideoCommon {
 
@@ -344,7 +348,7 @@ void BufferCache<P>::DisableGraphicsUniformBuffer(size_t stage, u32 index) {
 
 template <class P>
 void BufferCache<P>::UpdateGraphicsBuffers(bool is_indexed) {
-    upload_stats.draw_count.fetch_add(1, std::memory_order_relaxed); // 0.8.3 perf: threads line
+    AddSingleWriter(upload_stats.draw_count, 1); // 0.8.3 perf: threads line (GPU thread only; 1.1.0: no lock)
     do {
         channel_state->has_deleted_buffers = false;
         DoUpdateGraphicsBuffers(is_indexed);
@@ -966,7 +970,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 }
                 const auto span = ImmediateBufferWithData(device_addr, size);
                 runtime.PushFastUniformBuffer(stage, binding_index, span);
-                upload_stats.uniform_bytes.fetch_add(size, std::memory_order_relaxed);
+                AddSingleWriter(upload_stats.uniform_bytes, size); // only writer: GPU thread (1.1.0)
                 return;
             }
         }
@@ -975,7 +979,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         // Stream buffer path to avoid stalling on non-Nvidia drivers or Vulkan
         const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
         device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
-        upload_stats.uniform_bytes.fetch_add(size, std::memory_order_relaxed);
+        AddSingleWriter(upload_stats.uniform_bytes, size); // only writer: GPU thread (1.1.0)
         return;
     }
     // Classic cached path
@@ -1823,6 +1827,44 @@ void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
                 return;
             }
         }
+#ifdef __OPENORBIS__
+        // 1.1.0 staging-split (texture_cache/ps4_staging_split.h): over 8 MiB, staging chunks of at
+        // most 8 MiB (byte ranges of the copies), each filled and copied in order.
+        if (VideoCommon::PS4Mem::GetFlags().staging_split && total_size_bytes > VideoCommon::PS4Split::kChunkBytes) {
+            if (Settings::values.enable_gpu_buffer_readback.GetValue()) {
+                for (const BufferCopy& copy : copies) {
+                    DownloadBufferMemory(buffer, buffer.CpuAddr() + copy.dst_offset, copy.size);
+                }
+            }
+            boost::container::small_vector<VideoCommon::PS4Split::BufferPiece<BufferCopy>, 16> pieces;
+            std::vector<size_t> ends;
+            VideoCommon::PS4Split::SplitBufferCopies(copies.data(), copies.size(), pieces, ends);
+            size_t first = 0;
+            for (const size_t end : ends) {
+                size_t bytes = 0;
+                for (size_t i = first; i < end; ++i) {
+                    bytes = (std::max)(bytes, size_t(pieces[i].copy.src_offset + pieces[i].copy.size));
+                }
+                auto upload_staging = runtime.UploadStagingBuffer(bytes);
+                boost::container::small_vector<BufferCopy, 16> chunk;
+                for (size_t i = first; i < end; ++i) {
+                    BufferCopy copy = pieces[i].copy;
+                    device_memory.ReadBlockUnsafe(buffer.CpuAddr() + copy.dst_offset,
+                                                  upload_staging.mapped_span.data() + copy.src_offset, copy.size);
+                    copy.src_offset += upload_staging.offset;
+                    chunk.push_back(copy);
+                }
+                const std::span<BufferCopy> chunk_span(chunk.data(), chunk.size());
+                const bool can_reorder = runtime.CanReorderUpload(buffer, chunk_span);
+                runtime.CopyBuffer(buffer, upload_staging.buffer, chunk_span, true, can_reorder);
+                VideoCommon::PS4Mem::staging_split.chunks.fetch_add(1, std::memory_order_relaxed);
+                VideoCommon::PS4Mem::staging_split.split_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                first = end;
+            }
+            VideoCommon::PS4Mem::staging_split.buffer_uploads.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+#endif
         auto upload_staging = runtime.UploadStagingBuffer(total_size_bytes);
         const std::span<u8> staging_pointer = upload_staging.mapped_span;
         for (BufferCopy& copy : copies) {
@@ -1929,6 +1971,54 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
         return;
     }
 
+#ifdef __OPENORBIS__
+    // 1.1.0 staging-split: over 8 MiB, download chunks of at most 8 MiB, one wait for the GPU.
+    if constexpr (USE_MEMORY_MAPS) {
+        if (VideoCommon::PS4Mem::GetFlags().staging_split && total_size_bytes > VideoCommon::PS4Split::kChunkBytes) {
+            // Split on the staging side: "src" = packed staging offset, "dst" = buffer offset.
+            boost::container::small_vector<BufferCopy, 4> packed;
+            for (const BufferCopy& copy : copies) {
+                packed.push_back(BufferCopy{.src_offset = copy.dst_offset, .dst_offset = copy.src_offset, .size = copy.size});
+            }
+            boost::container::small_vector<VideoCommon::PS4Split::BufferPiece<BufferCopy>, 16> pieces;
+            std::vector<size_t> ends;
+            VideoCommon::PS4Split::SplitBufferCopies(packed.data(), packed.size(), pieces, ends);
+            boost::container::small_vector<decltype(runtime.DownloadStagingBuffer(0)), 8> maps;
+            size_t first = 0;
+            for (const size_t end : ends) {
+                size_t bytes = 0;
+                for (size_t i = first; i < end; ++i) {
+                    bytes = (std::max)(bytes, size_t(pieces[i].copy.src_offset + pieces[i].copy.size));
+                }
+                maps.push_back(runtime.DownloadStagingBuffer(bytes));
+                boost::container::small_vector<BufferCopy, 16> chunk;
+                for (size_t i = first; i < end; ++i) {
+                    const BufferCopy& piece = pieces[i].copy;
+                    chunk.push_back(BufferCopy{.src_offset = piece.dst_offset,
+                                               .dst_offset = piece.src_offset + maps.back().offset,
+                                               .size = piece.size});
+                    buffer.MarkUsage(piece.dst_offset, piece.size);
+                }
+                runtime.CopyBuffer(maps.back().buffer, buffer, std::span<BufferCopy>(chunk.data(), chunk.size()), true);
+                VideoCommon::PS4Mem::staging_split.chunks.fetch_add(1, std::memory_order_relaxed);
+                VideoCommon::PS4Mem::staging_split.split_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                first = end;
+            }
+            runtime.Finish();
+            first = 0;
+            for (size_t c = 0; c < ends.size(); ++c) {
+                for (size_t i = first; i < ends[c]; ++i) {
+                    const BufferCopy& piece = pieces[i].copy;
+                    device_memory.WriteBlockUnsafe(buffer.CpuAddr() + piece.dst_offset,
+                                                   maps[c].mapped_span.data() + piece.src_offset, piece.size);
+                }
+                first = ends[c];
+            }
+            VideoCommon::PS4Mem::staging_split.buffer_downloads.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     if constexpr (USE_MEMORY_MAPS) {
         auto download_staging = runtime.DownloadStagingBuffer(total_size_bytes);
         const u8* const mapped_memory = download_staging.mapped_span.data();

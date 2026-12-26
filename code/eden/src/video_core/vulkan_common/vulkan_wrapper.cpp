@@ -531,6 +531,15 @@ void Image::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_IMAGE, name);
 }
 
+VkDeviceSize Image::DedicatedBytes() const noexcept {
+    if (!handle || !allocator || !allocation) {
+        return 0;
+    }
+    VmaAllocationInfo2 info{};
+    vmaGetAllocationInfo2(allocator, allocation, &info);
+    return info.dedicatedMemory ? info.allocationInfo.size : 0;
+}
+
 void Image::Release() const noexcept {
     if (handle) {
         vmaDestroyImage(allocator, handle, allocation);

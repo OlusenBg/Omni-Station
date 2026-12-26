@@ -713,7 +713,10 @@ void MemoryManager::FlushCaching() {
     if (accumulator.InvalidateAll([this](GPUVAddr addr, size_t size) {
         GetSubmappedRangeImpl<false>(addr, size, page_stash2);
     })) {
-        rasterizer->InnerInvalidation(VideoCommon::FixSmallVectorADL(page_stash2));
+        // 1.1.0 (agent AT): pass the ranges as a span. FixSmallVectorADL copied them into a fresh
+        // std::vector (push_back, no reserve) on every call with the PS4's older Boost: a heap
+        // allocation on most draws. Same elements, same order.
+        rasterizer->InnerInvalidation(std::span<const std::pair<DAddr, std::size_t>>(page_stash2.data(), page_stash2.size()));
         page_stash2.clear();
     }
 }

@@ -6,8 +6,14 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include <tuple>
 #include <stdint.h>
+#ifdef __OPENORBIS__
+#include <sys/stat.h>
+#endif
 
 #if defined(ARCHITECTURE_x86_64)
 #include <immintrin.h>
@@ -36,11 +42,16 @@ extern "C" {
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/nvdec.h"
 #include "video_core/host1x/vic.h"
+#include "video_core/host1x/vic_fast_plan.h"
 #include "video_core/memory_manager.h"
 #include "video_core/textures/decoders.h"
 
 #if defined(ARCHITECTURE_x86_64)
 #include "common/cpu_features.h"
+#endif
+
+#ifdef __OPENORBIS__
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* line); // externals/ps4sup/crashlog.cpp
 #endif
 
 #if defined(ARCHITECTURE_x86_64) \
@@ -82,6 +93,80 @@ void SwizzleSurface(std::span<u8> output, u32 out_stride, std::span<const u8> in
         offs_x += offs_y ? 0 : out_stride; // Wrap into next tile row
     }
 }
+
+// PS4 1.1.0 vic-fast (agent AW; default on, off: flag file vic-fast-off). TotK's opening movie
+// spent ~23 ms per frame here on the Jaguar (three full-surface passes through 16-bit-per-channel
+// surfaces); the common case now runs in one pass per row (vic_fast.h), bit-identical (host test
+// tools/vic-fast-test). Off = exactly the old passes. PC builds: always on (same output).
+bool VicFastOn() {
+#ifdef __OPENORBIS__
+    static const bool on = [] {
+        struct stat st;
+        const bool enabled = stat("/data/switch-emu/vic-fast-off", &st) != 0;
+        if (ps4_boot_trace) {
+            ps4_boot_trace(enabled ? "video: 1.1.0 vic-fast on (flag file vic-fast-off)"
+                                   : "video: 1.1.0 vic-fast off (flag file vic-fast-off)");
+        }
+        return enabled;
+    }();
+    return on;
+#else
+    return true;
+#endif
+}
+
+#ifdef __OPENORBIS__
+// One line whenever the decision or the frame/surface geometry changes (max 16 per session), so a
+// log shows which path TotK's movie takes and why.
+void TraceFastDecision(const Tegra::Host1x::ConfigStruct& config, const Tegra::Host1x::SlotStruct& slot,
+                       s32 frame_w, s32 frame_h, bool planar, const char* reason) {
+    static std::atomic<int> lines{0};
+    static std::atomic<u64> last{0};
+    if (!ps4_boot_trace) {
+        return;
+    }
+    const auto& o = config.output_surface_config;
+    const u64 key = (u64(u32(frame_w)) << 48) ^ (u64(u32(frame_h)) << 32) ^
+                    (u64(u32(o.out_surface_width)) << 18) ^ u64(u32(o.out_surface_height)) ^
+                    (u64(u32(o.out_pixel_format.Value())) << 40) ^ (u64(u32(o.out_block_kind.Value())) << 56) ^
+                    (u64(planar) << 63) ^ u64(reinterpret_cast<uintptr_t>(reason));
+    if (last.exchange(key, std::memory_order_relaxed) == key ||
+        lines.fetch_add(1, std::memory_order_relaxed) >= 16) {
+        return;
+    }
+    const auto format = o.out_pixel_format.Value();
+    const char* fmt_name = format == Tegra::Host1x::VideoPixelFormat::A8B8G8R8   ? "A8B8G8R8"
+                           : format == Tegra::Host1x::VideoPixelFormat::X8B8G8R8 ? "X8B8G8R8"
+                           : format == Tegra::Host1x::VideoPixelFormat::A8R8G8B8 ? "A8R8G8B8"
+                           : format == Tegra::Host1x::VideoPixelFormat::Y8__V8U8_N420 ? "NV12"
+                                                                                 : "other";
+    char line[384];
+    std::snprintf(line, sizeof(line),
+                  "video: 1.1.0 vic-fast: frame %dx%d %s, slot %ux%u, output %ux%u (luma %ux%u) %s %s "
+                  "(block height %u), matrix %s -> %s%s%s",
+                  frame_w, frame_h, planar ? "yuv420p" : "nv12",
+                  u32(slot.surface_config.slot_surface_width) + 1, u32(slot.surface_config.slot_surface_height) + 1,
+                  u32(o.out_surface_width) + 1, u32(o.out_surface_height) + 1, u32(o.out_luma_width) + 1,
+                  u32(o.out_luma_height) + 1, fmt_name,
+                  o.out_block_kind.Value() == Tegra::Host1x::BlkKind::Pitch ? "pitch" : "block-linear",
+                  u32(o.out_block_height), slot.color_matrix.matrix_enable ? "on" : "off",
+                  reason ? "old path (" : "one pass", reason ? reason : "", reason ? ")" : "");
+    ps4_boot_trace(line);
+}
+
+void TraceFastReplay(const char* why) {
+    static std::atomic<int> lines{0};
+    if (!ps4_boot_trace || lines.fetch_add(1, std::memory_order_relaxed) >= 8) {
+        return;
+    }
+    char line[160];
+    std::snprintf(line, sizeof(line), "video: 1.1.0 vic-fast: replayed the old passes for the last one-pass frame (%s)", why);
+    ps4_boot_trace(line);
+}
+#else
+void TraceFastDecision(const Tegra::Host1x::ConfigStruct&, const Tegra::Host1x::SlotStruct&, s32, s32, bool, const char*) {}
+void TraceFastReplay(const char*) {}
+#endif
 
 } // namespace
 
@@ -125,6 +210,13 @@ void LogAllocFailure(const char* what, size_t bytes) noexcept {
 } // namespace
 
 void Vic::Execute() noexcept {
+#ifdef __OPENORBIS__
+    // 1.1.0 (agent AL, measurement only): "avg vic" in the 10 s "video:" line (ffmpeg.cpp).
+    struct VicTimer {
+        u64 start = FFmpeg::VideoTimerNs();
+        ~VicTimer() { FFmpeg::NoteVicRun(start); }
+    } vic_timer;
+#endif
     ConfigStruct config{};
     host1x.gmmu_manager.ReadBlock(regs.config_struct_offset.Address(), &config, sizeof(ConfigStruct));
 
@@ -137,12 +229,23 @@ void Vic::Execute() noexcept {
 
     if (Settings::values.nvdec_emulation.GetValue() != Settings::NvdecEmulation::Off) {
         bool decoded_frame = false;
+        size_t enabled_slots = 0;
+        for (auto const& slot_struct : config.slot_structs) {
+            enabled_slots += slot_struct.config.slot_enable ? 1 : 0;
+        }
         for (size_t i = 0; i < config.slot_structs.size(); i++) {
             if (auto& slot_config = config.slot_structs[i]; slot_config.config.slot_enable) {
                 auto const luma_offset = regs.surfaces[i][SurfaceIndex::Current].luma.Address();
                 if (nvdec_id == -1)
                     nvdec_id = host1x.frame_queue.VicFindNvdecFdFromOffset(luma_offset);
                 if (auto frame = host1x.frame_queue.GetFrame(nvdec_id, luma_offset); frame.get()) {
+                    // PS4 1.1.0 vic-fast: one slot, one pass, written straight to the guest surface.
+                    if (enabled_slots == 1 && TryFastFrame(config, i, frame)) {
+                        has_decoded_frame = true;
+                        FFmpeg::NoteVideoFrameShown();
+                        return;
+                    }
+                    ReplayFastFrame(); // the old passes below build on the previous frame's buffers
                     switch (frame->GetPixelFormat()) {
                     case AV_PIX_FMT_YUV420P:
                         ReadY8__V8U8_N420(slot_config, regs.surfaces[i], std::move(frame), true);
@@ -167,10 +270,22 @@ void Vic::Execute() noexcept {
         }
         if (decoded_frame) {
             has_decoded_frame = true;
+            FFmpeg::NoteVideoFrameShown(); // PS4 1.1.0: the 10 s "video:" boot-trace line (ffmpeg.cpp)
         } else if (!has_decoded_frame) {
             return;
+        } else if (fast_pending) {
+            // No new frame: the old path writes the previous result again. If that was a one-pass
+            // frame and nothing in the config changed, do the same pass again (same output).
+            if (std::memcmp(&config, &fast_config, sizeof(ConfigStruct)) == 0) {
+                auto const frame = fast_frame;
+                if (TryFastFrame(config, fast_slot, frame)) {
+                    return;
+                }
+            }
+            ReplayFastFrame();
         }
     } else {
+        ReplayFastFrame();
         // Fill the frame with black, as otherwise they can have random data and be very glitchy.
         std::fill(output_surface.begin(), output_surface.end(), Pixel{});
     }
@@ -721,7 +836,7 @@ void Vic::Blend(const ConfigStruct& config, const SlotStruct& slot, VideoPixelFo
     }
 }
 
-void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) noexcept {
+void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config, bool prefilled) noexcept {
     constexpr u32 BytesPerPixel = 1;
 
     auto surface_width{output_surface_config.out_surface_width + 1};
@@ -917,7 +1032,9 @@ void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) n
             LogAllocFailure("output scratch", out_luma_size + out_chroma_size);
             return;
         }
-        Decode(luma_scratch.data(), chroma_scratch.data());
+        if (!prefilled) {
+            Decode(luma_scratch.data(), chroma_scratch.data());
+        }
 
         Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_luma(host1x.gmmu_manager, regs.output_surface.luma.Address(), out_luma_swizzle_size, &swizzle_scratch);
         Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_chroma(host1x.gmmu_manager, regs.output_surface.chroma_u.Address(), out_chroma_swizzle_size, &swizzle_scratch);
@@ -950,7 +1067,9 @@ void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) n
             LogAllocFailure("output scratch", out_luma_size + out_chroma_size);
             return;
         }
-        Decode(luma_scratch.data(), chroma_scratch.data());
+        if (!prefilled) {
+            Decode(luma_scratch.data(), chroma_scratch.data());
+        }
         host1x.gmmu_manager.WriteBlock(regs.output_surface.luma.Address(), luma_scratch.data(), out_luma_size);
         host1x.gmmu_manager.WriteBlock(regs.output_surface.chroma_u.Address(), chroma_scratch.data(), out_chroma_size);
     } break;
@@ -960,7 +1079,7 @@ void Vic::WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) n
     }
 }
 
-void Vic::WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixelFormat format) noexcept {
+void Vic::WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixelFormat format, bool scratch_only) noexcept {
     constexpr u32 BytesPerPixel = 4;
 
     auto surface_width = output_surface_config.out_surface_width + 1;
@@ -1089,6 +1208,9 @@ void Vic::WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixel
             return;
         }
         Decode(luma_scratch.data(), output_surface.data());
+        if (scratch_only) {
+            return; // vic-fast replay: luma_scratch as the old path leaves it, nothing written
+        }
 
         Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_luma(host1x.gmmu_manager, regs.output_surface.luma.Address(), out_swizzle_size, &swizzle_scratch);
         if (block_height == 1) {
@@ -1098,6 +1220,9 @@ void Vic::WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixel
         }
     } break;
     case BlkKind::Pitch: {
+        if (scratch_only) {
+            return; // vic-fast keeps luma_scratch exact itself in pitch mode (same backup writes)
+        }
         LOG_TRACE(HW_GPU, "Writing ABGR pitch frame\n"
             "\tinput surface {}x{} stride {} size {:#x}"
             "\toutput surface {}x{} stride {} size {:#x}",
@@ -1114,6 +1239,113 @@ void Vic::WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixel
     default:
         UNREACHABLE();
         break;
+    }
+}
+
+bool Vic::TryFastFrame(const ConfigStruct& config, size_t slot_index,
+                       const std::shared_ptr<const FFmpeg::Frame>& frame) noexcept {
+    if (!VicFastOn()) {
+        return false;
+    }
+    auto const& slot = config.slot_structs[slot_index];
+    auto const pixel_format = frame->GetPixelFormat();
+    if (pixel_format != AV_PIX_FMT_YUV420P && pixel_format != AV_PIX_FMT_NV12) {
+        return false;
+    }
+    const bool planar = pixel_format == AV_PIX_FMT_YUV420P;
+    VicFast::Plan plan;
+    const char* reason = VicFast::MakePlan(config, slot, frame->GetWidth(), frame->GetHeight(), planar,
+                                           COMPILED_HAS_SSE41 && HasSSE41(), plan);
+    TraceFastDecision(config, slot, frame->GetWidth(), frame->GetHeight(), planar, reason);
+    if (reason) {
+        return false;
+    }
+
+    const FastKey key{
+        u32(slot.surface_config.slot_surface_width) + 1,
+        u32(slot.surface_config.slot_surface_height) + 1,
+        u32((std::min)(frame->GetWidth(), s32(slot.surface_config.slot_surface_width + 1))),
+        u32((std::min)(frame->GetHeight(), s32(slot.surface_config.slot_surface_height + 1))),
+        plan.row.cover_w,
+        plan.row.cover_h,
+        u32(config.output_surface_config.out_surface_width) + 1,
+        u32(config.output_surface_config.out_surface_height) + 1,
+        plan.out_luma_width,
+        plan.out_luma_height,
+        plan.block_linear ? 1u : 0u,
+        plan.nv12 ? 1u : 0u,
+    };
+    if (fast_pending && !(key == fast_key)) {
+        // The previous one-pass frame wrote other regions than this one will: bring the buffers up
+        // to date with it first, so a later replay of this frame alone leaves them exact.
+        ReplayFastFrame();
+        TraceFastReplay("frame geometry changed");
+    }
+    // From here on this frame is the one a replay would redo (also if the write below can't get
+    // its scratch memory: the old path had done Read and Blend before failing there too).
+    fast_frame = frame;
+    fast_config = config;
+    fast_key = key;
+    fast_slot = slot_index;
+    fast_planar = planar;
+    fast_pending = true;
+
+    plan.row.luma = frame->GetPlane(0);
+    plan.row.chroma_u = frame->GetPlane(1);
+    plan.row.chroma_v = planar ? frame->GetPlane(2) : nullptr;
+    plan.row.luma_stride = frame->GetStride(0);
+    plan.row.chroma_stride = frame->GetStride(1);
+    static_assert(sizeof(Pixel) == sizeof(VicFast::Pixel16) && offsetof(Pixel, a) == offsetof(VicFast::Pixel16, a));
+    plan.row.surface = reinterpret_cast<const u8*>(output_surface.data());
+
+    if (plan.nv12) {
+        // Decode's output computed from the frame; the rest is WriteY8__V8U8_N420 unchanged.
+        if (!luma_scratch.try_resize_destructive(plan.out_luma_size) ||
+            !chroma_scratch.try_resize_destructive(plan.out_chroma_size)) {
+            LogAllocFailure("output scratch", size_t(plan.out_luma_size) + plan.out_chroma_size);
+            return true; // as the old path: the frame is skipped
+        }
+        VicFast::ComposeNV12(plan.row, plan.surface_height, luma_scratch.data(), plan.out_luma_stride,
+                             chroma_scratch.data(), plan.out_chroma_stride);
+        WriteY8__V8U8_N420(config.output_surface_config, true);
+    } else if (plan.block_linear) {
+        const u32 block_height = plan.block_height;
+        auto const out_swizzle_size = Texture::CalculateSize(true, 4, plan.out_luma_width, plan.out_luma_height, 1, block_height, 0);
+        Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_luma(host1x.gmmu_manager, regs.output_surface.luma.Address(), out_swizzle_size, &swizzle_scratch);
+        VicFast::BlockLinearLayout layout;
+        layout.Build(plan.out_luma_width, block_height);
+        VicFast::WriteBlockLinear(plan.row, layout, out_luma.data(), 0, plan.out_luma_height);
+    } else {
+        // Same order and buffers as WriteABGR's pitch case (luma_scratch is the backup copy).
+        if (!luma_scratch.try_resize_destructive(plan.out_luma_size)) {
+            LogAllocFailure("output scratch", plan.out_luma_size);
+            return true; // as the old path: the frame is skipped
+        }
+        Tegra::Memory::GpuGuestMemoryScoped<u8, Core::Memory::GuestMemoryFlags::SafeWrite> out_luma(host1x.gmmu_manager, regs.output_surface.luma.Address(), plan.out_luma_size, &luma_scratch);
+        VicFast::WritePitch(plan.row, out_luma.data(), plan.out_luma_stride, 0, plan.surface_height);
+    }
+    return true;
+}
+
+void Vic::ReplayFastFrame() noexcept {
+    if (!fast_pending) {
+        return;
+    }
+    fast_pending = false;
+    auto frame = std::move(fast_frame);
+    auto const& slot = fast_config.slot_structs[fast_slot];
+    auto const format = fast_config.output_surface_config.out_pixel_format;
+    ReadY8__V8U8_N420(slot, regs.surfaces[fast_slot], std::move(frame), fast_planar);
+    if (slot_alloc_failed) {
+        slot_alloc_failed = false;
+        return;
+    }
+    Blend(fast_config, slot, format);
+    // Block-linear ABGR: the one pass skipped luma_scratch. (NV12 and pitch kept the scratch
+    // buffers exactly as the old path does.)
+    if (format != VideoPixelFormat::Y8__V8U8_N420 &&
+        fast_config.output_surface_config.out_block_kind == BlkKind::Generic_16Bx2) {
+        WriteABGR(fast_config.output_surface_config, format, true);
     }
 }
 

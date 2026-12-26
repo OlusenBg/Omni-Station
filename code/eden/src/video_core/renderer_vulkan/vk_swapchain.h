@@ -162,8 +162,22 @@ public:
     void OverlayDrawPS4(void (*draw)(uint32_t* dst, const uint32_t* src, int pitch, void* ctx), void* ctx);
     void OverlayEndPS4();
 
+    // 1.1.0 (agent BF) async present / smooth-frames.
+    /// Presenting from the VulkanPresent thread: AcquireNextImage must not Flush the scheduler (that
+    /// is the GPU thread's); it only waits for ticks the GPU thread has already flushed.
+    void SetPresentThreadPS4(bool on) {
+        ps4_present_thread = on;
+    }
+    struct FlipTimingPS4 {
+        int pending = -1;          ///< our flips not yet on screen (-1: flip status unreadable)
+        long long us_to_vblank = -1; ///< until the next vblank (-1: unknown)
+    };
+    /// Flip queue state now (one sceVideoOutGetFlipStatus call). Presenting thread only.
+    FlipTimingPS4 FlipTimingNowPS4() const;
+
 private:
     int overlay_shown{-1}, overlay_spare{-1};
+    bool ps4_present_thread{false};
 #endif
     bool has_imm{false};
     bool has_mailbox{false};

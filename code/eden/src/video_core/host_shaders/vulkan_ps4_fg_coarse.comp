@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// 1.1.0 (agent BG) Smooth frames, optical-flow-lite pass 3 of 7: coarse block matching on L1.
+// One work group per 4x4 L1 block (64x64 pixels at 1080p): every integer offset within +-FG_COARSE_R
+// L1 texels (+-64 px at 1080p), forward (H block -> F) and backward (F block -> H). Cost = mean
+// absolute luma difference + FG_LAMBDA_C per texel of motion; the first minimum in scan order (dy
+// outer, dx inner) wins. Coordinates clamped at the edges. Reference: flow_ref.py (coarse).
+
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, r32f) uniform readonly image2D l1_h;
+layout(binding = 1, r32f) uniform readonly image2D l1_f;
+layout(binding = 2, rgba32f) uniform writeonly image2D coarse_field; // fwd xy, bwd xy (L1 texels)
+
+layout(push_constant) uniform Dims {
+    ivec4 lv;   // W0, H0, W1, H1
+    ivec4 grid; // CW, CH, RW, RH
+};
+
+const int FG_COARSE_R = 4;
+const float FG_LAMBDA_C = 0.002;
+const int SIDE = 2 * FG_COARSE_R + 1;
+const int CANDS = SIDE * SIDE; // per direction
+
+shared float cost[2 * CANDS];
+shared vec2 best[2];
+
+void main() {
+    const ivec2 block = ivec2(gl_WorkGroupID.xy);
+    const int tid = int(gl_LocalInvocationIndex);
+    const ivec2 hi = lv.zw - 1;
+    for (int c = tid; c < 2 * CANDS; c += 64) {
+        const int dir = c / CANDS;
+        const int k = c - dir * CANDS;
+        const ivec2 d = ivec2(k % SIDE, k / SIDE) - FG_COARSE_R;
+        float sad = 0.0;
+        for (int j = 0; j < 4; j++) {
+            for (int i = 0; i < 4; i++) {
+                const ivec2 p = 4 * block + ivec2(i, j);
+                const ivec2 pa = clamp(p, ivec2(0), hi);
+                const ivec2 pb = clamp(p + d, ivec2(0), hi);
+                const float a = dir == 0 ? imageLoad(l1_h, pa).r : imageLoad(l1_f, pa).r;
+                const float b = dir == 0 ? imageLoad(l1_f, pb).r : imageLoad(l1_h, pb).r;
+                sad += abs(a - b);
+            }
+        }
+        cost[c] = sad * (1.0 / 16.0) + FG_LAMBDA_C * float(abs(d.x) + abs(d.y));
+    }
+    barrier();
+    if (tid < 2) {
+        int bi = 0;
+        float bc = cost[tid * CANDS];
+        for (int k = 1; k < CANDS; k++) {
+            const float v = cost[tid * CANDS + k];
+            if (v < bc) {
+                bc = v;
+                bi = k;
+            }
+        }
+        best[tid] = vec2(ivec2(bi % SIDE, bi / SIDE) - FG_COARSE_R);
+    }
+    barrier();
+    if (tid == 0 && block.x < grid.x && block.y < grid.y) {
+        imageStore(coarse_field, block, vec4(best[0], best[1]));
+    }
+}

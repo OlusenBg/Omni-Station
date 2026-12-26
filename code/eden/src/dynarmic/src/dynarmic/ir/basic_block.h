@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -80,6 +81,19 @@ public:
     /// Sets the end location for this basic block.
     inline void SetEndLocation(const LocationDescriptor& descriptor) noexcept {
         end_location = descriptor;
+    }
+
+    /// 1.1.0 jit-follow-b (A64): a block translated in pieces (across unconditional branches) covers
+    /// the guest span [begin, end) for invalidation; end == 0: Location() to EndLocation() as usual.
+    inline void SetGuestSpan(std::uint64_t begin, std::uint64_t end) noexcept {
+        guest_span_begin = begin;
+        guest_span_end = end;
+    }
+    inline std::uint64_t GuestSpanBegin() const noexcept {
+        return guest_span_begin;
+    }
+    inline std::uint64_t GuestSpanEnd() const noexcept {
+        return guest_span_end;
     }
 
     /// Gets the condition required to pass in order to execute this block.
@@ -161,6 +175,9 @@ public:
     size_t cond_failed_cycle_count = 0;
     /// Number of cycles this block takes to execute.
     size_t cycle_count = 0;
+    /// 1.1.0 jit-follow-b: see SetGuestSpan.
+    std::uint64_t guest_span_begin = 0;
+    std::uint64_t guest_span_end = 0;
 };
 static_assert(sizeof(Block) == 4096);
 

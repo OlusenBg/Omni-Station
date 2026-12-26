@@ -1,0 +1,14 @@
+id prof-rabbids-1
+log 1.1.0 profile: Mario + Rabbids Sparks of Hope [0100317013770000][v0].nsp, 10 min in game
+flag profiler-on on
+launch Mario + Rabbids Sparks of Hope [0100317013770000][v0].nsp
+wait 60
+press A
+wait 15
+screenshot prof-rabbids-1-in
+wait 300
+screenshot prof-rabbids-1-5
+wait 300
+screenshot prof-rabbids-1-10
+quit
+flag profiler-on off

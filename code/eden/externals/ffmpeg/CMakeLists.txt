@@ -166,8 +166,11 @@ if (OPENORBIS)
         -lc
         -lm
     )
+    # Omni-Station 1.1.0 (agent AL): pthreads are no longer disabled, so libavcodec can decode
+    # videos on 2 threads (video_core/host1x/ffmpeg.cpp, flag video-fast-decode-off). configure
+    # autodetects them (pthread_* come from libkernel via -lkernel below); if detection fails the
+    # build is the same as before (1 thread) and the boot trace says "built without thread support".
     list(APPEND FFmpeg_CROSS_COMPILE_FLAGS
-        --disable-pthreads
         --extra-cflags=-I${CMAKE_SYSROOT}/usr/include
         --extra-cxxflags=-I${CMAKE_SYSROOT}/usr/include
         --extra-libs="${FFmpeg_CROSS_COMPILE_LIBS}"

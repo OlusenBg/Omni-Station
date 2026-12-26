@@ -1,0 +1,16 @@
+id prof-smo-1
+log 1.1.0 profile: Super Mario Odyssey [0100000000010000][v0].nsp, 10 min in game
+flag profiler-on on
+launch Super Mario Odyssey [0100000000010000][v0].nsp
+wait 60
+press A
+wait 5
+press A
+wait 40
+screenshot prof-smo-1-in
+wait 300
+screenshot prof-smo-1-5
+wait 300
+screenshot prof-smo-1-10
+quit
+flag profiler-on off

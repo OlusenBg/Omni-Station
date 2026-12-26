@@ -12,6 +12,7 @@
 #include "common/assert.h"
 #include "common/common_types.h"
 
+#include "dynarmic/common/ps4_codegen_flags.h"
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/emit_x64.h"
 #include "dynarmic/interface/optimization_flags.h"
@@ -975,7 +976,9 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t 
         return;
     }
 
-    const Xbyak::Reg64 nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
+    // 1.1.0 jit-nzcv-lookahead: flags set as usual, not captured (see EmitContext::elided_nzcv_get).
+    const bool nzcv_elided = nzcv_inst && nzcv_inst == ctx.elided_nzcv_get;
+    const Xbyak::Reg64 nzcv = nzcv_elided ? Xbyak::Reg64{-1} : DoNZCV(code, ctx.reg_alloc, nzcv_inst);
     const Xbyak::Reg result = ctx.reg_alloc.UseScratchGpr(code, args[0]).changeBit(bitsize);
     const Xbyak::Reg8 carry = DoCarry(code, ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr(code).cvt8() : Xbyak::Reg8{-1};
@@ -1015,7 +1018,7 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t 
         }
     }
 
-    if (nzcv_inst) {
+    if (nzcv_inst && !nzcv_elided) {
         code.lahf();
         code.seto(code.al);
         ctx.reg_alloc.DefineValue(code, nzcv_inst, nzcv);
@@ -1065,7 +1068,9 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         return;
     }
 
-    const Xbyak::Reg64 nzcv = DoNZCV(code, ctx.reg_alloc, nzcv_inst);
+    // 1.1.0 jit-nzcv-lookahead: flags set (and CF complemented) as usual, not captured.
+    const bool nzcv_elided = nzcv_inst && nzcv_inst == ctx.elided_nzcv_get;
+    const Xbyak::Reg64 nzcv = nzcv_elided ? Xbyak::Reg64{-1} : DoNZCV(code, ctx.reg_alloc, nzcv_inst);
     const Xbyak::Reg result = (is_cmp ? ctx.reg_alloc.UseGpr(code, args[0]) : ctx.reg_alloc.UseScratchGpr(code, args[0])).changeBit(bitsize);
     const Xbyak::Reg8 carry = DoCarry(code, ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr(code).cvt8() : Xbyak::Reg8{-1};
@@ -1126,9 +1131,11 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
         if (invert_output_carry) {
             code.cmc();
         }
-        code.lahf();
-        code.seto(code.al);
-        ctx.reg_alloc.DefineValue(code, nzcv_inst, nzcv);
+        if (!nzcv_elided) {
+            code.lahf();
+            code.seto(code.al);
+            ctx.reg_alloc.DefineValue(code, nzcv_inst, nzcv);
+        }
     }
     if (carry_inst) {
         if (invert_output_carry) {
@@ -1637,6 +1644,23 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
         if (const int bits = ZeroExtendedFromBits(inst->GetArg(0)); bits != 0 && args[0].IsInGpr(ctx.reg_alloc) && bits <= 32) {
             ctx.reg_alloc.DefineValue(code, inst, args[0]);
             return;
+        }
+        // 1.1.0 jit-getset-wx (the forwarded W value of a SetW -> GetX pair): a 32-bit ALU result or a
+        // W register load is already zero in bits 32-63 - the same rule (and opt-out) as 0.3.0's
+        // EmitA64SetW without re-zero-extension (a64_emit_x64.cpp IsZeroExtendedGpr32).
+        if (CodegenGetSetWX() && CodegenSetWWithoutZeroExtend() && !inst->GetArg(0).IsImmediate() && args[0].IsInGpr(ctx.reg_alloc)) {
+            switch (inst->GetArg(0).GetInstRecursive()->GetOpcode()) {
+            case IR::Opcode::Add32:
+            case IR::Opcode::Sub32:
+            case IR::Opcode::And32:
+            case IR::Opcode::Or32:
+            case IR::Opcode::Eor32:
+            case IR::Opcode::A64GetW:
+                ctx.reg_alloc.DefineValue(code, inst, args[0]);
+                return;
+            default:
+                break;
+            }
         }
     }
     if (args[0].IsInXmm(ctx.reg_alloc) && code.HasHostFeature(HostFeature::SSE41) && ctx.HasOptimization(OptimizationFlag::HostRegisterLocality)) {

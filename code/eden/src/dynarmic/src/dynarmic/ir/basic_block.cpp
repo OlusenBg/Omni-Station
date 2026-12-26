@@ -69,6 +69,8 @@ void Block::Reset(LocationDescriptor location_) noexcept {
     terminal = std::monostate{};
     cond_failed_cycle_count = 0;
     cycle_count = 0;
+    guest_span_begin = 0;
+    guest_span_end = 0;
     ASSERT(instructions.size() == 0);
 }
 

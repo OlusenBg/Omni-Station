@@ -5,9 +5,9 @@
 <!-- status:start -->
 <p align="center">
   <img alt="status: released" src="https://img.shields.io/badge/status-released-3fb950?style=for-the-badge&labelColor=000000">
-  <img alt="version: 1.0.0" src="https://img.shields.io/badge/version-1.0.0-58a6ff?style=for-the-badge&labelColor=000000">
+  <img alt="version: 1.2.0" src="https://img.shields.io/badge/version-1.2.0-58a6ff?style=for-the-badge&labelColor=000000">
 </p>
-<p align="center"><b>1.0.0 was released on December 24, 2026.</b><br><sub>Get it from the <a href="../../releases/latest">Releases</a> page.</sub></p>
+<p align="center"><b>1.2.0 is out: much faster in big games (Zelda TotK +38%), Smooth frames and more.</b><br><sub>Get it from the <a href="../../releases/latest">Releases</a> page.</sub></p>
 <!-- status:end -->
 
 <p align="center">

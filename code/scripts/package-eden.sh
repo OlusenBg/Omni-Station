@@ -5,6 +5,7 @@
 # 0.8.0 (agent F) - the edition, second argument (default tester), and a tester ID for one tester:
 #   docker/run.sh scripts/package-eden.sh 0.8.0 tester TOREX   out/OMNI-STATION-v0.8.0-tester-TOREX.pkg
 #   docker/run.sh scripts/package-eden.sh 1.0.0 public         out/OMNI-STATION-v1.0.0.pkg
+#   docker/run.sh scripts/package-eden.sh 1.2.0 public         out/OMNI-STATION-v1.2.0-CORE7.pkg (the next release)
 # The edition is only a file in the package (edition.txt, read by edition.cpp at start), so one build
 # gives every tester's .pkg; out/eboot.bin is the same program for all. Without the second argument:
 # tester edition, no ID, and the package keeps its old name (<content id>.pkg).
@@ -88,6 +89,9 @@ cp "$WORK/eboot.bin" /work/out/eboot.bin
 echo "dev build: /work/out/eboot.bin (out/eboot.bin; tools/remote/ps4deploy.sh <ps4-ip> out/eboot.bin)"
 # EBOOT_ONLY=1: just that, no .pkg.
 if [ "${EBOOT_ONLY:-0}" = 1 ]; then
+    # (1.1.0, agent BD) param.sfo is not in an eboot: the installed package decides whether the app
+    # may use core 6 (CORE7 below). The boot trace's "thread: core-pin ... core 6 ..." line says which.
+    echo "eboot only: param.sfo unchanged (core 6 only if the installed .pkg was built with CORE7=1)"
     mkdir -p /build/oelf && cp "$WORK/eden-cli.oelf" "/build/oelf/eden-cli-v$VERSION.oelf" && { [ "$ELF" -ef "/build/oelf/eden-cli-v$VERSION.elf" ] || cp "$ELF" "/build/oelf/eden-cli-v$VERSION.elf"; }
     ls -la /work/out/eboot.bin
     exit 0
@@ -108,18 +112,28 @@ rsvg-convert -w 512 -h 512 -o "$STAGE/sce_sys/icon0.png" /work/assets/icon.svg
 # 0x3f): the dev2 core7-offload test logged "core 6 refused" for every thread. With this package,
 # check the boot trace for "cpu mode" (sceKernelGetCpumode, 2 in the plain package) and
 # core7-offload's "cores 0x3f -> 0x40 (result 0)". Core 6 is shared with the system software, so
-# watch the PS button / Home menu, notifications and suspend/resume. Output: out/experimental/*-CORE7.pkg.
+# watch the PS button / Home menu, notifications and suspend/resume. Output: see 1.1.0 below.
 # PRO=1 and CORE7=1 combine (ATTRIBUTE 0x00810000, *-PRO-CORE7.pkg).
+#
+# 1.1.0 (agent BD): CORE7 is ON by default for the 1.2.0 development packages; CORE7=0 builds the
+# plain package (ATTRIBUTE 0, as 1.0.0). A CORE7-only package goes where the plain one would (out/
+# or PKG_OUT), named with -CORE7; out/experimental/ is only for PRO=1. The app finds out at start
+# whether it got core 6 (common/thread.cpp core-pin probe, boot trace "thread: core-pin ... core 6
+# allowed|refused") and places threads the old way if not, so both packages run the same eboot.
+# Only a full .pkg install changes param.sfo: an eboot-only dev deploy or an in-app (eboot) update
+# keeps whatever the installed package has. Decide before the 1.2.0 release which one ships.
 MAKE_PKG="$DPS4/scripts/make-pkg.sh"
 PKG_OUT="${PKG_OUT:-/work/out}"
 mkdir -p "$PKG_OUT"
+FINAL_DIR="$PKG_OUT"
 SFO_ATTRIBUTE=0
 SUFFIX=""
 if [ "${PRO:-0}" = 1 ]; then
     SFO_ATTRIBUTE=$((SFO_ATTRIBUTE | 0x00800000))
     SUFFIX="$SUFFIX-PRO"
+    FINAL_DIR=/work/out/experimental
 fi
-if [ "${CORE7:-0}" = 1 ]; then
+if [ "${CORE7:-1}" = 1 ]; then
     SFO_ATTRIBUTE=$((SFO_ATTRIBUTE | 0x00010000))
     SUFFIX="$SUFFIX-CORE7"
 fi
@@ -131,13 +145,15 @@ if [ "$SFO_ATTRIBUTE" != 0 ]; then
     export DOLPHIN_PS4_MODULES_DIR="${DOLPHIN_PS4_MODULES_DIR:-$DPS4/modules}"
     MAKE_PKG="$WORK/make-pkg-attr.sh"
     PKG_OUT="$WORK/attr-out"
-    mkdir -p "$PKG_OUT" /work/out/experimental
-    echo "param.sfo ATTRIBUTE $ATTR_HEX (experimental package$SUFFIX)"
+    mkdir -p "$PKG_OUT" "$FINAL_DIR"
+    echo "param.sfo ATTRIBUTE $ATTR_HEX (package$SUFFIX; CORE7=0 PRO=0 for the plain package)"
+else
+    echo "param.sfo ATTRIBUTE 0 (plain package: cores 0-5 only)"
 fi
 PKG="$(SFO_STYLE=plain NO_RIGHT_SPRX=1 "$MAKE_PKG" "$STAGE" "$TITLE_ID" "$APP_TITLE" "$APP_VER" "$CONTENT_LABEL" "$PKG_OUT" | tail -1)"
 if [ -n "$SUFFIX" ]; then
-    mv "$PKG" "/work/out/experimental/$(basename "$PKG" .pkg)$SUFFIX.pkg"
-    PKG="/work/out/experimental/$(basename "$PKG" .pkg)$SUFFIX.pkg"
+    mv "$PKG" "$FINAL_DIR/$(basename "$PKG" .pkg)$SUFFIX.pkg"
+    PKG="$FINAL_DIR/$(basename "$PKG" .pkg)$SUFFIX.pkg"
 fi
 # 0.8.0 (agent F): with an edition given, a name per edition / tester (one .pkg per tester side by side).
 if [ -n "${2:-}" ]; then

@@ -101,6 +101,8 @@ public:
         // (0.4.0: the two small fields first, into the padding after `recompile` - 56 bytes, not 64.)
         u8 ps4_len = 0;    ///< bytes of the access at the site (up to the code after it)
         bool ps4_patched = false;
+        bool ps4_sp = false;  ///< 1.1.0 jit-sp-pagetable: the address is SP + imm (in the padding)
+        u32 ps4_base = 0;  ///< 1.1.0 jit-base-mark: IR name of the address's base value (0: none); in the padding
         u64 ps4_next = 0;  ///< next fastmem site of the same block (a ring); 0 = not linked
         u64 ps4_slow = 0;  ///< the site's slow path (its abort label: page-table/callback access, then on)
 #endif

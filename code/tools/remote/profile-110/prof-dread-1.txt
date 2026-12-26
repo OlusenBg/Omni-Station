@@ -1,0 +1,20 @@
+id prof-dread-1
+log 1.1.0 profile: Metroid Dread [010093801237C000][v0].nsp, 10 min in game
+flag profiler-on on
+launch Metroid Dread [010093801237C000][v0].nsp
+wait 120
+press A
+wait 10
+press A
+wait 10
+press A
+wait 10
+press A
+wait 70
+screenshot prof-dread-1-in
+wait 300
+screenshot prof-dread-1-5
+wait 300
+screenshot prof-dread-1-10
+quit
+flag profiler-on off

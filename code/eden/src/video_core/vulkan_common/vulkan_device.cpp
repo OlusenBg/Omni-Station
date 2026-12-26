@@ -38,6 +38,7 @@
 
 #ifdef __OPENORBIS__
 #include <cstdio>
+#include <sys/stat.h>
 extern "C" __attribute__((weak)) void ps4_boot_trace(const char* line); // externals/ps4sup/crashlog.cpp
 namespace {
 // 0.8.2 vma-block-mb (see vma.h and Device::Device): VMA's "small heap" limit, 1 GiB unless the
@@ -763,21 +764,33 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
     VkDeviceSize preferred_block_size = is_integrated ? (64u * 1024u * 1024u) : (256u * 1024u * 1024u);
 #ifdef __OPENORBIS__
-    // 0.8.2 vma-block-mb (opt-in, agent M): /data/switch-emu/vma-block-mb holding a number of MiB
-    // (4-256) sets VMA's block size for every heap, the 1 GiB GTT heap included (VMA gives heaps
-    // of 1 GiB or less 1/8 of their size: 128 MiB). Smaller blocks leave less empty space inside
-    // them (Metroid Dread: ~200-370 MiB of the ~640 MiB in VMA blocks unused) and requests over
-    // half a block get memory of their own, freed exactly; but more, smaller allocations of
-    // direct memory (a possible fps cost): an A/B knob, default unchanged.
+    // 0.8.2 vma-block-mb (agent M): /data/switch-emu/vma-block-mb holding a number of MiB (4-256)
+    // sets VMA's block size for every heap, the 1 GiB GTT heap included (VMA gives heaps of 1 GiB
+    // or less 1/8 of their size: 128 MiB). Smaller blocks leave less empty space inside them
+    // (Metroid Dread: ~200-370 MiB of the ~640 MiB in VMA blocks unused) and requests over half a
+    // block get memory of their own, freed exactly; but more, smaller allocations of direct memory.
+    // 1.1.0 (agent AM): 16 MiB is the DEFAULT. TotK with 64 MiB blocks died ~20 s into gameplay
+    // with 909 MiB of VMA slack (ps4-logs/totk-dev5); with 16 MiB it played ~40 min, slack ~100-490
+    // MiB (ps4-logs/totk-dev6-ingame). The file still sets any size; /data/switch-emu/vma-block-mb-off
+    // brings back the old sizes (64 MiB, 128 MiB for the GTT heap).
     {
+        constexpr unsigned kDefaultMb = 16;
+        struct stat off_st;
+        const bool old_sizes = stat("/data/switch-emu/vma-block-mb-off", &off_st) == 0;
         unsigned mb = 0;
-        if (FILE* file = std::fopen("/data/switch-emu/vma-block-mb", "r")) {
-            if (std::fscanf(file, "%u", &mb) != 1) {
-                mb = 0;
+        if (!old_sizes) {
+            if (FILE* file = std::fopen("/data/switch-emu/vma-block-mb", "r")) {
+                if (std::fscanf(file, "%u", &mb) != 1) {
+                    mb = 0;
+                }
+                std::fclose(file);
             }
-            std::fclose(file);
         }
-        const bool on = mb >= 4 && mb <= 256;
+        const bool from_file = mb >= 4 && mb <= 256;
+        if (!old_sizes && !from_file) {
+            mb = kDefaultMb;
+        }
+        const bool on = !old_sizes;
         if (on) {
             preferred_block_size = VkDeviceSize(mb) << 20;
             g_ps4_vma_small_heap_max = 0; // no heap is "small": every heap uses the block size
@@ -785,11 +798,14 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         if (ps4_boot_trace) {
             const VkPhysicalDeviceMemoryProperties mp = physical.GetMemoryProperties().memoryProperties;
             char line[400];
-            int n = std::snprintf(line, sizeof(line),
-                                  on ? "memory: 0.8.2 vma-block-mb on: %u MiB VMA blocks for every heap; heaps"
-                                     : "memory: 0.8.2 vma-block-mb off (default %u MiB VMA blocks, 1/8 of heaps of "
-                                       "1 GiB or less; file vma-block-mb with 4-256 MiB sets one size); heaps",
-                                  on ? mb : unsigned(preferred_block_size >> 20));
+            int n = on ? std::snprintf(line, sizeof(line),
+                                       "memory: 1.1.0 vma-block-mb on: %u MiB VMA blocks for every heap (%s; off: "
+                                       "vma-block-mb-off); heaps",
+                                       mb, from_file ? "from the file vma-block-mb" : "default")
+                       : std::snprintf(line, sizeof(line),
+                                       "memory: 1.1.0 vma-block-mb off (file vma-block-mb-off: old %u MiB VMA blocks, "
+                                       "1/8 of heaps of 1 GiB or less); heaps",
+                                       unsigned(preferred_block_size >> 20));
             for (u32 h = 0; h < mp.memoryHeapCount && n > 0 && size_t(n) < sizeof(line); ++h) {
                 n += std::snprintf(line + n, sizeof(line) - size_t(n), " %u: %llu MiB%s", h,
                                    (unsigned long long)(mp.memoryHeaps[h].size >> 20),

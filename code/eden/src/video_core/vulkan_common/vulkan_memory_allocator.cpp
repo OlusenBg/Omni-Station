@@ -117,7 +117,29 @@ namespace {
                                                           : (res == VK_SUCCESS ? "succeeded" : "failed otherwise"),
                                        retries);
         }
+        // 1.1.0 oom-drain (texture_cache/ps4_memory.h; off: oom-drain-off): before giving up, wait for
+        // the GPU and free what is only waiting for it (the texture cache's destruction rings, idle
+        // staging buffers, spare VMA blocks), then retry for up to 1.5 s. Off the PS4 it does nothing.
+        if (IsOutOfMemory(res)) {
+            (void)VideoCommon::PS4Mem::OomDrainAndRetry(what, bytes, [&] {
+                res = attempt(2);
+                return res == VK_SUCCESS;
+            });
+        }
         return res;
+    }
+
+    // 1.1.0 alloc-guard (texture_cache/ps4_memory.h): what each kind of buffer allocation counts as.
+    [[nodiscard]] int PS4AllocKind(MemoryUsage usage) {
+        switch (usage) {
+        case MemoryUsage::DeviceLocal:
+        case MemoryUsage::DeviceLocalHostWrite:
+            return VideoCommon::PS4Mem::kAllocBufferDevice;
+        case MemoryUsage::Upload:
+            return VideoCommon::PS4Mem::kAllocBufferUpload;
+        default:
+            return VideoCommon::PS4Mem::kAllocBufferOther;
+        }
     }
 } // namespace
 
@@ -264,6 +286,7 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci) const
         }
         return vmaCreateImage(allocator, &ci, &relaxed, &handle, &allocation, &alloc_info);
     }));
+    VideoCommon::PS4Mem::NoteGpuAlloc(VideoCommon::PS4Mem::kAllocImage, alloc_info.size); // 1.1.0 alloc-guard
 
     // Log GPU memory allocation for images
     if (GPU::Logging::IsActive() &&
@@ -310,6 +333,7 @@ vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsa
         }
         return vmaCreateBuffer(allocator, &ci, &relaxed, &handle, &allocation, &alloc_info);
     }));
+    VideoCommon::PS4Mem::NoteGpuAlloc(PS4AllocKind(usage), alloc_info.size); // 1.1.0 alloc-guard
     vmaGetAllocationMemoryProperties(allocator, allocation, &property_flags);
 
     // Log GPU memory allocation for buffers
@@ -376,6 +400,7 @@ vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsa
         return vmaCreateBufferWithAlignment(allocator, &ci, &relaxed, min_alignment, &handle, &allocation,
                                             &alloc_info);
     }));
+    VideoCommon::PS4Mem::NoteGpuAlloc(PS4AllocKind(usage), alloc_info.size); // 1.1.0 alloc-guard
     vmaGetAllocationMemoryProperties(allocator, allocation, &property_flags);
 
     u8 *data = reinterpret_cast<u8 *>(alloc_info.pMappedData);
@@ -427,6 +452,7 @@ MemoryCommit MemoryAllocator::Commit(const VkMemoryRequirements &reqs, MemoryUsa
     });
 
     vk::Check(res);
+    VideoCommon::PS4Mem::NoteGpuAlloc(VideoCommon::PS4Mem::kAllocCommit, info.size); // 1.1.0 alloc-guard
     return MemoryCommit(allocator, a, info);
 }
 
@@ -467,6 +493,7 @@ MemoryCommit MemoryAllocator::Commit(const vk::Buffer &buffer, MemoryUsage usage
     });
 
     vk::Check(res);
+    VideoCommon::PS4Mem::NoteGpuAlloc(VideoCommon::PS4Mem::kAllocCommit, info.size); // 1.1.0 alloc-guard
     vk::Check(vmaBindBufferMemory2(allocator, a, 0, raw, nullptr));
     return MemoryCommit(allocator, a, info);
 }

@@ -118,6 +118,9 @@ int traceFd() {
     if (g_traceFd < 0) {
         createFolders();
         // Keep the last run's trace (after a crash, the next start would overwrite it).
+        // 1.2.0 (agent BK): and the one before it, as boot-trace.prev2.log (a play session
+        // followed by one more game start lost the session's trace: Hollow Knight, dev25).
+        rename("/data/switch-emu/logs/boot-trace.prev.log", "/data/switch-emu/logs/boot-trace.prev2.log");
         rename("/data/switch-emu/logs/boot-trace.log", "/data/switch-emu/logs/boot-trace.prev.log");
         g_traceFd = open("/data/switch-emu/logs/boot-trace.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
     }
@@ -532,6 +535,9 @@ extern "C" void ps4_trace_klog_start() {
 
 // Appends a line to /data/switch-emu/logs/boot-trace.log (startup milestones), prefixed with the
 // seconds since the first trace line.
+extern "C" int ps4_emutls_fast(void);  // emutls.c (1.1.0 emutls-fast)
+extern "C" int ps4_memcpy128(void);    // dps4/ps4_string.c (1.1.0 memcpy-128)
+
 extern "C" void ps4_boot_trace(const char* stage) {
     const int fd = traceFd();
     if (fd < 0)
@@ -583,6 +589,12 @@ extern "C" void ps4_boot_trace(const char* stage) {
                              "0.8.2 early lines queued, writer thread from SDL_AppInit on (off: trace-klog-early-off)"
                            : "trace: 0.5.0 kernel-log copy of trace lines async (default; off: trace-klog-sync); "
                              "0.8.2 early lines queued off (trace-klog-early-off): writer thread after the first 32 lines");
+        ps4_boot_trace(ps4_emutls_fast()
+                           ? "tls: 1.1.0 emutls-fast on (thread_local lookups without pthread_getspecific; off: emutls-fast-off)"
+                           : "tls: 1.1.0 emutls-fast off (flag file emutls-fast-off)");
+        ps4_boot_trace(ps4_memcpy128()
+                           ? "libc: 1.1.0 memcpy-128 on (bulk copies in 128-bit SSE, 64 bytes a loop; off: memcpy-128-off)"
+                           : "libc: 1.1.0 memcpy-128 off (flag file memcpy-128-off)");
     }
     if (ps4_status_push) {
         char shown[200];

@@ -38,6 +38,7 @@
 #include "tester_mode.h"  // 0.7.0 (agent A): tester mode, save backup to USB
 #include "edition.h"      // 0.8.0 (agent F): editions, Dev mode, tester ID, beta expiry
 #include "updater.h"      // 0.7.0 (agent B): Settings > System > Check for updates
+#include "diagnosis.h"    // 1.1.0 (agent BC): Settings > System > Send reports, the consent popup
 #include "load_error.h"   // 0.8.0 (agent H): failed-load page, unreadable files in the library
 #include "ps4_username.h" // 0.8.0 (agent G): Settings > System > Username
 #include "usb_drive.h"    // 0.8.3 (agent U): games on a USB drive
@@ -566,6 +567,9 @@ struct Options {
     /// Rendering test (Settings > Tools): Flat colours - every fragment shader replaced by a constant
     /// colour (the flat-colours switch file, vk_pipeline_cache.cpp). No drawing is graphics = false.
     bool flat_colours = false;
+    /// 1.1.0 (agent BG): Smooth frames - generated in-between frames in steady 25-58 fps games (the
+    /// smooth-frames switch file, vk_present_manager.cpp). Off by default.
+    bool smooth_frames = false;
 };
 
 // options.txt / .opts format version. 2 (0.1.8): async shaders became the default - files from
@@ -647,7 +651,8 @@ Options ReadOptions() {
             !FileExists("null-renderer"), FileExists("profile"), FileExists("async-shaders"),
             FileExists("handheld"), FileExists("res-050") ? 2 : FileExists("res-075") ? 1 : 0,
             FileExists("gpu-high"), FileExists("cross-is-a"), FileExists("spread-threads"), ReadOverlay(0),
-            ReadOverlay(1), FileExists("pin-threads"), FileExists("verbose-log"), FileExists("flat-colours")};
+            ReadOverlay(1), FileExists("pin-threads"), FileExists("verbose-log"), FileExists("flat-colours"),
+            FileExists("smooth-frames")};
 }
 
 void WriteOptions(const Options& o) {
@@ -666,6 +671,8 @@ void WriteOptions(const Options& o) {
     SetFile("pin-threads", o.pin_threads);
     SetFile("verbose-log", o.debug_log);
     SetFile("flat-colours", o.graphics && o.flat_colours);
+    SetFile("smooth-frames", o.smooth_frames); // (1.1.0 agent BG: kept as it is when on - it may hold tuning;
+                                               // never touch smooth-frames-test: the dev/remote tests' own switch)
     if (FILE* f = fopen("/data/switch-emu/overlay.txt", "w")) {
         fprintf(f, "%d %d\n", o.overlay, o.overlay_corner);
         fclose(f);
@@ -703,6 +710,7 @@ bool LoadOptionsFile(const std::string& path, Options& o) {
         else if (k == "overlay") o.overlay = std::clamp(value, 0, 2);
         else if (k == "overlay_corner") o.overlay_corner = std::clamp(value, 0, 3);
         else if (k == "flat_colours") o.flat_colours = value;
+        else if (k == "smooth_frames") o.smooth_frames = value; // (1.1.0 agent BG)
     }
     fclose(f);
     if (version < 2)
@@ -714,10 +722,10 @@ void SaveOptionsFile(const std::string& path, const Options& o) {
     if (FILE* f = fopen(path.c_str(), "w")) {
         fprintf(f, "multicore=%d\nfastmem=%d\ncpu_unsafe=%d\ngraphics=%d\nprofile=%d\nasync_shaders=%d\nhandheld=%d\n"
                    "resolution=%d\ngpu_high=%d\ncross_is_a=%d\nspread_threads=%d\noverlay=%d\noverlay_corner=%d\n"
-                   "pin_threads=%d\ndebug_log=%d\nflat_colours=%d\noptions_version=%d\n",
+                   "pin_threads=%d\ndebug_log=%d\nflat_colours=%d\nsmooth_frames=%d\noptions_version=%d\n",
                 o.multicore, o.fastmem, o.cpu_unsafe, o.graphics, o.profile, o.async_shaders, o.handheld, o.resolution,
                 o.gpu_high, o.cross_is_a, o.spread_threads, o.overlay, o.overlay_corner, o.pin_threads, o.debug_log,
-                o.flat_colours, kOptionsVersion);
+                o.flat_colours, o.smooth_frames, kOptionsVersion);
         fclose(f);
     }
 }
@@ -1331,6 +1339,9 @@ void ps4_menu_run() {
     ps4_error_pages_begin(prefs.remote, setup.prod_keys, setup.title_keys, setup.firmware_files, int(games.size()));
     if (first_boot)
         ps4_firstboot_start(prefs.remote, setup.prod_keys, setup.firmware_files > 0, !games.empty());
+    // 1.1.0 (agent BC): opt-in diagnosis reports - the choice (trace line); with Yes, a report from the
+    // last run is queued and the queue sent in the background (diagnosis.cpp).
+    ps4_diagnosis_launcher_start(prefs.remote);
 
     enum Row { kGraphics, kMode, kResolution, kGpuAccuracy, kButtons, kTestPads, kSpread, kPin, kMulticore, kFastmem,
                kAccuracy, kAsync, kProfiler, kBenchmarks, kInstall, kBackup, kUseGlobal, kOverlay, kOverlayCorner, kKeys,
@@ -1342,7 +1353,9 @@ void ps4_menu_run() {
                kUsername, // (0.8.0 agent G)
                kInterface, // (0.8.2 agent J)
                kLanguage, kFirstBoot, kAboutFonts, // (0.9.0 agent Y)
-               kAboutBoost }; // (0.9.0 agent AC)
+               kAboutBoost, // (0.9.0 agent AC)
+               kDiagnosis, // (1.1.0 agent BC)
+               kSmooth }; // (1.1.0 agent BG)
     const std::string app_version = AppVersion(), ps4_firmware = Ps4Firmware();
     int& layout = prefs.layout;
     static const char* const kOverlayModes[] = {N_("Off"), N_("FPS"), N_("Detailed")};
@@ -1384,6 +1397,7 @@ void ps4_menu_run() {
         // The rows, category by category (a game's own settings: only what a game can have).
         std::vector<std::pair<int, const char*>> layout_rows = {
             {kGraphics, N_("Graphics")}, {kMode, N_("Graphics")}, {kResolution, N_("Graphics")}, {kGpuAccuracy, N_("Graphics")},
+            {kSmooth, N_("Graphics")}, // (1.1.0 agent BG)
             {kMulticore, N_("Performance")}, {kFastmem, N_("Performance")}, {kAccuracy, N_("Performance")},
             {kAsync, N_("Performance")}, {kSpread, N_("Performance")}, {kPin, N_("Performance")},
             {kButtons, N_("Controls")}, {kTestPads, N_("Controls")},
@@ -1404,6 +1418,7 @@ void ps4_menu_run() {
                                                    {kKeys, N_("System")}, {kFirmware, N_("System")}, {kSetupCheck, N_("System")}, {kUsername, N_("System")},
                                                    {kAppVersion, N_("System")}, {kCheckUpdates, N_("System")}, {kPs4Firmware, N_("System")},
                                                    {kFirstBoot, N_("System")}, // (0.9.0 agent Y: last in System)
+                                                   {kDiagnosis, N_("System")}, // (1.1.0 agent BC: after it)
                                                    // The app's credits (the NOTICE file's GPL 7(b) author credit).
                                                    {kAboutApp, N_("About")}, {kAboutAuthor, N_("About")}, {kAboutSource, N_("About")},
                                                    {kAboutBasedOn, N_("About")}, {kAboutLicense, N_("About")},
@@ -1425,7 +1440,7 @@ void ps4_menu_run() {
                            r.first == kBenchmarks || r.first == kDevBuild;
                 });
         }
-        constexpr int kSharedRows = 16; // the per-game categories' rows, first in both scopes
+        constexpr int kSharedRows = 17; // the per-game categories' rows, first in both scopes
         std::vector<int> ids;
         std::vector<std::string> cats;
         for (const auto& [id, cat] : layout_rows)
@@ -1483,6 +1498,12 @@ void ps4_menu_run() {
                 settings.push_back({N_("GPU accuracy"), o.gpu_high ? N_("High") : N_("Low"),
                                     N_("Low skips some exact GPU synchronisation for speed. Try High if a game shows "
                                     "missing or flickering graphics.")});
+                break;
+            case kSmooth: // (1.1.0 agent BG)
+                settings.push_back({N_("Smooth frames"), o.smooth_frames ? N_("On") : N_("Off"),
+                                    N_("Makes motion look smoother in games that run at a steady 25 to 58 fps by "
+                                    "adding in-between frames. Adds a little input delay. Does not make the game run "
+                                    "faster.")});
                 break;
             case kButtons:
                 settings.push_back({N_("Button layout"), o.cross_is_a ? N_("Cross = A") : N_("Switch positions"),
@@ -1613,6 +1634,12 @@ void ps4_menu_run() {
                                     N_("Shows the welcome steps again: language, username, and where your games, keys "
                                        "and firmware go.")});
                 break;
+            case kDiagnosis: // (1.1.0 agent BC, diagnosis.cpp)
+                settings.push_back({N_("Send reports"), ps4_diagnosis_choice() == 1 ? N_("On") : N_("Off"),
+                                    N_("Sends a short report when a game crashes or runs below 15 fps, to help speed "
+                                       "up Omni-Station's development. No names, nothing that identifies your PS4. "
+                                       "omni-station.com/privacy")});
+                break;
             case kCheckUpdates: // (0.7.0 agent B, updater.cpp)
                 settings.push_back({N_("Check for updates"), ps4_updater_settings_value(),
                                     N_("Looks for a new version of Omni-Station on GitHub (needs the internet). It asks "
@@ -1716,6 +1743,8 @@ void ps4_menu_run() {
             switch (ids[j]) {
             case kSpread: case kPin: case kMulticore: case kFastmem: case kAsync: case kProfiler: case kDebugLog: case kRemote:
             case kTesterMode: case kDevMode:
+            case kDiagnosis: // (1.1.0 agent BC)
+            case kSmooth:    // (1.1.0 agent BG)
                 e.kind = kSettingToggle;
                 break;
             case kTestPads: case kBenchmarks: case kInstall: case kBackup: case kUseGlobal: case kDevBuild: case kSetupCheck:
@@ -1750,6 +1779,7 @@ void ps4_menu_run() {
                 case kMode: e.changed = a.handheld != b.handheld; break;
                 case kResolution: e.changed = a.resolution != b.resolution; break;
                 case kGpuAccuracy: e.changed = a.gpu_high != b.gpu_high; break;
+                case kSmooth: e.changed = a.smooth_frames != b.smooth_frames; break; // (1.1.0 agent BG)
                 case kButtons: e.changed = a.cross_is_a != b.cross_is_a; break;
                 case kSpread: e.changed = a.spread_threads != b.spread_threads; break;
                 case kPin: e.changed = a.pin_threads != b.pin_threads; break;
@@ -1845,6 +1875,12 @@ void ps4_menu_run() {
         }
         // 0.7.0 (agent B): the updater's check at start and its dialogs (updater.cpp).
         if (ps4_updater_tick(pressed)) {
+            ps4_diagnosis_dialog_lost(); // (1.1.0 agent BC: the consent popup comes back after it)
+            usleep(16 * 1000);
+            continue;
+        }
+        // 1.1.0 (agent BC): the diagnosis reports' consent popup, while the choice isn't made.
+        if (ps4_diagnosis_tick(pressed)) {
             usleep(16 * 1000);
             continue;
         }
@@ -2032,6 +2068,9 @@ void ps4_menu_run() {
                 case kButtons:
                     o.cross_is_a = !o.cross_is_a;
                     break;
+                case kSmooth: // (1.1.0 agent BG)
+                    did = flip(o.smooth_frames);
+                    break;
                 case kSpread:
                     did = flip(o.spread_threads);
                     break;
@@ -2085,6 +2124,13 @@ void ps4_menu_run() {
                     ps4_launcher_toast(TrF("Save backup: {}", backup_value).c_str());
                     confirmed = true;
                     break;
+                case kDiagnosis: { // (1.1.0 agent BC) a switch: Left off, Right on, Cross flips it
+                    bool on = ps4_diagnosis_choice() == 1;
+                    did = flip(on);
+                    if (did)
+                        ps4_diagnosis_set_choice(on);
+                    break;
+                }
                 case kCheckUpdates: // (0.7.0 agent B) the result shows in a dialog
                     did = false;
                     confirmed = true;

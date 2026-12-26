@@ -730,6 +730,10 @@ public:
         return usage;
     }
 
+    /// PS4 1.1.0 dram-guard: the size of this image's memory when VMA gave it a VkDeviceMemory of
+    /// its own (freeing the image gives that memory back at once), 0 when it sits in a shared block.
+    [[nodiscard]] VkDeviceSize DedicatedBytes() const noexcept;
+
 private:
     void Release() const noexcept;
 

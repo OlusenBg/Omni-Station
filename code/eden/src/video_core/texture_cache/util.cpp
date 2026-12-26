@@ -1109,6 +1109,314 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
     }
 }
 
+// 1.1.0 staging-split (texture_cache/ps4_staging_split.h, agent BH). Same math as UnswizzleImage,
+// ConvertImage and SwizzleBlockLinearImage above, for one piece of their packed layouts.
+namespace {
+struct PS4LevelParams {
+    u32 bpp_log2;
+    Extent2D tile_size;
+    Extent3D level_size;
+    Extent3D num_tiles;
+    Extent3D block;
+    u32 stride_alignment;
+    size_t guest_level_offset;
+    u32 layer_stride;
+    u32 host_bytes_per_layer;
+};
+
+PS4LevelParams PS4UnswizzleLevel(const ImageInfo& info, s32 level) {
+    PS4LevelParams p{};
+    p.bpp_log2 = BytesPerBlockLog2(info.format);
+    p.tile_size = DefaultBlockSize(info.format);
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const s32 num_levels = info.resources.levels;
+    const std::array level_sizes = CalculateLevelSizes(level_info, num_levels);
+    const Extent2D gob = GobSize(p.bpp_log2, info.block.height, info.tile_width_spacing);
+    const u32 layer_size = CalculateLevelBytes(level_sizes, num_levels);
+    p.layer_stride = AlignLayerSize(layer_size, info.size, level_info.block, p.tile_size.height,
+                                    info.tile_width_spacing);
+    p.guest_level_offset = CalculateLevelBytes(level_sizes, level);
+    p.level_size = AdjustMipSize(info.size, level);
+    p.host_bytes_per_layer = NumBlocks(p.level_size, p.tile_size) << p.bpp_log2;
+    p.num_tiles = AdjustTileSize(p.level_size, p.tile_size);
+    p.block = AdjustMipBlockSize(p.num_tiles, level_info.block, level, level_info.num_levels);
+    p.stride_alignment = StrideAlignment(p.num_tiles, info.block, gob, p.bpp_log2);
+    return p;
+}
+
+/// Bytes of one block (GOB_SIZE_Y << block.height rows of tiles, full width) of a block linear
+/// surface, as Tegra::Texture's swizzler lays it out for this stride.
+size_t PS4BlockBytes(u32 width_tiles, u32 bytes_per_block, u32 stride_alignment_log2, Extent3D block) {
+    const u32 stride = Common::AlignUpLog2(width_tiles, stride_alignment_log2) * bytes_per_block;
+    const u32 gobs_in_x = Common::DivCeilLog2(stride, Tegra::Texture::GOB_SIZE_X_SHIFT);
+    return size_t(gobs_in_x) << (Tegra::Texture::GOB_SIZE_SHIFT + block.height + block.depth);
+}
+} // Anonymous namespace
+
+bool PS4UnswizzleSources(const ImageInfo& info, std::vector<PS4Split::Source>& out) {
+    out.clear();
+    if (info.num_samples > 1) {
+        return false;
+    }
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    if (info.type == ImageType::Linear) {
+        const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+        const u32 rows = Common::DivCeil(info.size.height, tile_size.height);
+        if (info.size.depth != 1 || info.resources.layers != 1 || info.resources.levels != 1 ||
+            (info.pitch >> bpp_log2) << bpp_log2 != info.pitch || rows == 0) {
+            return false;
+        }
+        out.push_back(PS4Split::Source{
+            .copy =
+                BufferImageCopy{
+                    .buffer_offset = 0,
+                    .buffer_size = size_t(info.pitch) * rows,
+                    .buffer_row_length = info.pitch * tile_size.width >> bpp_log2,
+                    .buffer_image_height = info.size.height,
+                    .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+                    .image_offset = {0, 0, 0},
+                    .image_extent = info.size,
+                },
+            .layer_bytes = size_t(info.pitch) * rows,
+            .tile_height = tile_size.height,
+            .unit = 1,
+        });
+        return true;
+    }
+    if (info.type != ImageType::e1D && info.type != ImageType::e2D && info.type != ImageType::e3D) {
+        return false;
+    }
+    size_t host_offset = 0;
+    for (s32 level = 0; level < info.resources.levels; ++level) {
+        const PS4LevelParams p = PS4UnswizzleLevel(info, level);
+        const u32 unit = p.num_tiles.depth > 1 ? (1U << p.block.depth)
+                                               : (Tegra::Texture::GOB_SIZE_Y << p.block.height);
+        out.push_back(PS4Split::Source{
+            .copy =
+                BufferImageCopy{
+                    .buffer_offset = host_offset,
+                    .buffer_size = static_cast<size_t>(p.host_bytes_per_layer) * info.resources.layers,
+                    .buffer_row_length = Common::AlignUp(p.level_size.width, tile_size.width),
+                    .buffer_image_height = Common::AlignUp(p.level_size.height, tile_size.height),
+                    .image_subresource =
+                        {.base_level = level, .base_layer = 0, .num_layers = info.resources.layers},
+                    .image_offset = {0, 0, 0},
+                    .image_extent = p.level_size,
+                },
+            .layer_bytes = p.host_bytes_per_layer,
+            .tile_height = tile_size.height,
+            .unit = unit,
+        });
+        host_offset += static_cast<size_t>(p.host_bytes_per_layer) * info.resources.layers;
+        if (p.num_tiles.depth > 1 && info.resources.layers != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void PS4UnswizzlePiece(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+                       std::span<const u8> input, const PS4Split::Source& source,
+                       const PS4Split::Piece& piece, std::span<u8> output) {
+    if (info.type == ImageType::Linear) {
+        const size_t row_bytes = info.pitch;
+        gpu_memory.ReadBlockUnsafe(gpu_addr + piece.part_first * row_bytes, output.data(), piece.bytes);
+        return;
+    }
+    const s32 level = source.copy.image_subresource.base_level;
+    const PS4LevelParams p = PS4UnswizzleLevel(info, level);
+    const u32 bpp = 1U << p.bpp_log2;
+    for (s32 i = 0; i < piece.layer_count; ++i) {
+        const s32 layer = source.copy.image_subresource.base_layer + piece.layer_first + i;
+        std::span<const u8> src = input.subspan(p.guest_level_offset + size_t(layer) * p.layer_stride);
+        const std::span<u8> dst = output.subspan(size_t(i) * p.host_bytes_per_layer);
+        if (piece.part_count == 0) {
+            Tegra::Texture::UnswizzleTexture(dst, src, bpp, p.num_tiles.width, p.num_tiles.height,
+                                             p.num_tiles.depth, p.block.height, p.block.depth,
+                                             p.stride_alignment);
+            continue;
+        }
+        const size_t block_bytes = PS4BlockBytes(p.num_tiles.width, bpp, p.stride_alignment, p.block);
+        if (piece.slices) {
+            const size_t slice_bytes =
+                size_t(Common::DivCeilLog2(p.num_tiles.height, p.block.height + Tegra::Texture::GOB_SIZE_Y_SHIFT)) *
+                block_bytes;
+            src = src.subspan((piece.part_first >> p.block.depth) * slice_bytes);
+            Tegra::Texture::UnswizzleTexture(dst, src, bpp, p.num_tiles.width, p.num_tiles.height,
+                                             piece.part_count, p.block.height, p.block.depth,
+                                             p.stride_alignment);
+        } else {
+            const u32 block_rows = Tegra::Texture::GOB_SIZE_Y << p.block.height;
+            src = src.subspan(size_t(piece.part_first / block_rows) * block_bytes);
+            Tegra::Texture::UnswizzleTexture(dst, src, bpp, p.num_tiles.width, piece.part_count, 1,
+                                             p.block.height, p.block.depth, p.stride_alignment);
+        }
+    }
+}
+
+bool PS4ConvertedSources(const ImageInfo& info, std::span<const BufferImageCopy> input_copies,
+                         std::vector<PS4Split::Source>& out) {
+    out.clear();
+    if (info.type != ImageType::e2D && info.type != ImageType::e1D) {
+        return false;
+    }
+    const auto recompression = Settings::values.astc_recompression.GetValue();
+    const bool astc = IsPixelFormatASTC(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    size_t output_offset = 0;
+    for (const BufferImageCopy& in : input_copies) {
+        const u32 level = in.image_subresource.base_level;
+        const Extent3D mip_size = AdjustMipSize(info.size, level);
+        const s32 layers = in.image_subresource.num_layers;
+        if (in.image_offset != Offset3D{} || in.image_subresource.base_layer != 0 || in.image_extent != mip_size ||
+            mip_size.depth != 1 || layers < 1 || in.buffer_size % size_t(layers) != 0 ||
+            in.buffer_row_length != Common::AlignUp(mip_size.width, tile_size.width) ||
+            in.buffer_image_height != Common::AlignUp(mip_size.height, tile_size.height)) {
+            return false;
+        }
+        size_t layer_bytes = 0;
+        u32 tile_height = 1;
+        if (astc && recompression == Settings::AstcRecompression::Uncompressed) {
+            layer_bytes = size_t(mip_size.width) * mip_size.height * BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
+        } else if (astc) {
+            const size_t aligned = size_t(Common::AlignUp(mip_size.width, 4U)) * Common::AlignUp(mip_size.height, 4U);
+            layer_bytes = recompression == Settings::AstcRecompression::Bc1 ? aligned / 2 : aligned;
+            tile_height = 4;
+        } else {
+            layer_bytes = size_t(mip_size.width) * mip_size.height * ConvertedBytesPerBlock(info.format);
+        }
+        // DecompressBCn treats the layers as one surface of height * layers: when a layer does not
+        // end on a whole row of 4x4 blocks, a range of layers would not convert to the same bytes.
+        const bool keep_whole = !astc && layers > 1 && (mip_size.height % 4 != 0 || mip_size.width < 4);
+        BufferImageCopy copy = in;
+        copy.buffer_offset = output_offset;
+        copy.buffer_size = layer_bytes * size_t(layers);
+        copy.buffer_row_length = mip_size.width;
+        copy.buffer_image_height = mip_size.height;
+        out.push_back(PS4Split::Source{
+            .copy = copy,
+            .layer_bytes = layer_bytes,
+            .tile_height = tile_height,
+            .unit = 1,
+            .keep_whole = keep_whole,
+        });
+        output_offset += copy.buffer_size;
+    }
+    return !out.empty();
+}
+
+void PS4ConvertLayers(std::span<const u8> input, const ImageInfo& info,
+                      std::span<const BufferImageCopy> input_copies, u32 index, s32 layer_first,
+                      s32 layer_count, std::span<u8> output) {
+    BufferImageCopy copy = input_copies[index];
+    const size_t input_layer = copy.buffer_size / size_t(copy.image_subresource.num_layers);
+    copy.buffer_offset += input_layer * size_t(layer_first);
+    copy.buffer_size = input_layer * size_t(layer_count);
+    copy.image_subresource.num_layers = layer_count;
+    ConvertImage(input, info, output, std::span<BufferImageCopy>(&copy, 1));
+}
+
+bool PS4DownloadSources(const ImageInfo& info, std::vector<PS4Split::Source>& out) {
+    out.clear();
+    if (info.num_samples > 1) {
+        return false;
+    }
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const u32 bytes_per_block = BytesPerBlock(info.format);
+    if (info.type == ImageType::Linear) {
+        if (tile_size.height != 1 || info.size.depth != 1 || info.pitch % bytes_per_block != 0) {
+            return false;
+        }
+        out.push_back(PS4Split::Source{
+            .copy = FullDownloadCopies(info)[0],
+            .layer_bytes = size_t(info.pitch) * info.size.height,
+            .tile_height = 1,
+            .unit = 1,
+        });
+        return true;
+    }
+    if (info.tile_width_spacing > 0 ||
+        (info.type != ImageType::e1D && info.type != ImageType::e2D && info.type != ImageType::e3D)) {
+        return false;
+    }
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const auto copies = FullDownloadCopies(info);
+    for (const BufferImageCopy& copy : copies) {
+        const s32 level = copy.image_subresource.base_level;
+        const Extent3D level_size = AdjustMipSize(info.size, level);
+        const Extent3D num_tiles = AdjustTileSize(level_size, tile_size);
+        const Extent3D block = AdjustMipBlockSize(num_tiles, level_info.block, level, level_info.num_levels);
+        if (num_tiles.depth > 1 && info.resources.layers != 1) {
+            return false;
+        }
+        out.push_back(PS4Split::Source{
+            .copy = copy,
+            .layer_bytes = size_t(NumBlocks(level_size, tile_size)) * bytes_per_block,
+            .tile_height = tile_size.height,
+            .unit = num_tiles.depth > 1 ? (1U << block.depth) : (Tegra::Texture::GOB_SIZE_Y << block.height),
+        });
+    }
+    return !out.empty();
+}
+
+void PS4SwizzlePiece(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
+                     const PS4Split::Source& source, const PS4Split::Piece& piece,
+                     std::span<const u8> memory, Common::ScratchBuffer<u8>& tmp_buffer) {
+    if (info.type == ImageType::Linear) {
+        BufferImageCopy copy = piece.copy;
+        copy.buffer_offset = 0;
+        SwizzlePitchLinearImage(gpu_memory, gpu_addr, info, copy, memory);
+        return;
+    }
+    const Extent3D size = info.size;
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const u32 bytes_per_block = BytesPerBlock(info.format);
+    const s32 level = source.copy.image_subresource.base_level;
+    const Extent3D level_size = AdjustMipSize(size, level);
+    const u32 host_bytes_per_layer = NumBlocks(level_size, tile_size) * bytes_per_block;
+    const Extent3D num_tiles = AdjustTileSize(level_size, tile_size);
+    const Extent3D block = AdjustMipBlockSize(num_tiles, level_info.block, level, level_info.num_levels);
+    const u32 num_levels = info.resources.levels;
+    const std::array sizes = CalculateLevelSizes(level_info, num_levels);
+    const size_t level_offset = CalculateLevelBytes(sizes, level);
+    const size_t layer_stride = AlignLayerSize(CalculateLevelBytes(sizes, num_levels), size, level_info.block,
+                                               tile_size.height, info.tile_width_spacing);
+    const size_t subresource_size = sizes[level];
+    // SwizzleBlockLinearImage calls SwizzleTexture with its default stride alignment (1).
+    const size_t block_bytes = PS4BlockBytes(num_tiles.width, bytes_per_block, 1, block);
+    for (s32 i = 0; i < piece.layer_count; ++i) {
+        const s32 layer = source.copy.image_subresource.base_layer + piece.layer_first + i;
+        const size_t guest_offset = level_offset + size_t(layer) * layer_stride;
+        const std::span<const u8> src = memory.subspan(size_t(i) * host_bytes_per_layer);
+        size_t offset = 0;
+        size_t length = subresource_size;
+        u32 height = num_tiles.height;
+        u32 depth = num_tiles.depth;
+        if (piece.part_count != 0 && piece.slices) {
+            const size_t slice_bytes =
+                size_t(Common::DivCeilLog2(num_tiles.height, block.height + Tegra::Texture::GOB_SIZE_Y_SHIFT)) *
+                block_bytes;
+            offset = size_t(piece.part_first >> block.depth) * slice_bytes;
+            length = size_t(Common::DivCeilLog2(piece.part_count, block.depth)) * slice_bytes;
+            depth = piece.part_count;
+        } else if (piece.part_count != 0) {
+            const u32 block_rows = Tegra::Texture::GOB_SIZE_Y << block.height;
+            offset = size_t(piece.part_first / block_rows) * block_bytes;
+            length = size_t(Common::DivCeil(piece.part_count, block_rows)) * block_bytes;
+            height = piece.part_count;
+            depth = 1;
+        }
+        if (offset >= subresource_size) {
+            continue;
+        }
+        length = (std::min)(length, subresource_size - offset);
+        Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadWrite> dst(
+            gpu_memory, gpu_addr + guest_offset + offset, length, &tmp_buffer);
+        SwizzleTexture(dst, src, bytes_per_block, num_tiles.width, height, depth, block.height, block.depth);
+    }
+}
+
 bool IsBlockLinearSizeCompatible(const ImageInfo& lhs, const ImageInfo& rhs, u32 lhs_level,
                                  u32 rhs_level, bool strict_size) noexcept {
     ASSERT(lhs.type != ImageType::Linear);

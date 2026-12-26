@@ -83,6 +83,14 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp16.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp32.frag
+    # 1.1.0 (agent BG) Smooth frames phase C: optical-flow-lite
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ps4_fg_luma.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ps4_fg_down.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ps4_fg_coarse.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ps4_fg_refine.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ps4_fg_median.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ps4_fg_final.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_ps4_fg_warp.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_quad_indexed.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_turbo_mode.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_uint8.comp

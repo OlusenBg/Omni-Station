@@ -4,6 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstdlib>
+#include <sys/stat.h>
 #include "common/settings.h"
 #include "core/core.h"
 #include "video_core/dma_pusher.h"
@@ -14,9 +17,33 @@
 #include "video_core/ps4_hang_diag.h"
 #include "video_core/rasterizer_interface.h"
 
+extern "C" __attribute__((weak)) void ps4_boot_trace(const char* line); // externals/ps4sup/crashlog.cpp
+
 namespace Tegra {
 
 constexpr u32 MacroRegistersStart = 0xE00;
+
+namespace {
+// 1.1.0 (agent AT): gpu-dma-batch, on by default; off switch /data/switch-emu/gpu-dma-batch-off
+// (host builds: EDEN_GPU_DMA_BATCH_OFF=1). Read once.
+bool DmaBatchEnabled() {
+    static const bool on = [] {
+#ifdef __OPENORBIS__
+        struct stat st;
+        const bool off = stat("/data/switch-emu/gpu-dma-batch-off", &st) == 0;
+#else
+        const char* e = std::getenv("EDEN_GPU_DMA_BATCH_OFF");
+        const bool off = e != nullptr && e[0] == '1';
+#endif
+        if (ps4_boot_trace)
+            ps4_boot_trace(off ? "gpu: 1.1.0 gpu-dma-batch off"
+                               : "gpu: 1.1.0 gpu-dma-batch on: runs of plain register writes go to the method sink "
+                                 "in one loop (off: gpu-dma-batch-off)");
+        return !off;
+    }();
+    return on;
+}
+} // namespace
 [[maybe_unused]] constexpr u32 ComputeInline = 0x6D;
 
 DmaPusher::DmaPusher(Core::System& system_, MemoryManager& memory_manager_, Control::ChannelState& channel_state_)
@@ -128,6 +155,33 @@ void DmaPusher::ProcessCommands(std::span<const CommandHeader> commands) {
             dma_state.is_last_call = true;
             index += max_write;
         } else if (dma_state.method_count) {
+            // 1.1.0 (agent AT) gpu-dma-batch: a run of incrementing register writes that only go to
+            // the engine's method sink (no executable method in it) is appended in one tight loop,
+            // instead of one CallMethod per word. Same sink entries in the same order, and the same
+            // dma_state afterwards as the per-word path; it stops before the first executable method,
+            // which then takes the normal path below.
+            if (!dma_increment_once && dma_state.method >= non_puller_methods && DmaBatchEnabled()) {
+                auto* const subchannel = subchannels[dma_state.subchannel];
+                const size_t avail = (std::min<size_t>)(dma_state.method_count, commands.size() - index);
+                const u32 first_method = dma_state.method;
+                size_t n = 0;
+                while (n < avail && !subchannel->execution_mask[first_method + n]) {
+                    ++n;
+                }
+                if (n >= 2) {
+                    auto& sink = subchannel->method_sink;
+                    for (size_t i = 0; i < n; ++i) {
+                        sink.emplace_back(first_method + u32(i), commands[index + i].argument);
+                    }
+                    const u32 count_at_last = dma_state.method_count - u32(n - 1);
+                    dma_state.dma_word_offset = u32((index + n - 1) * sizeof(u32));
+                    dma_state.is_last_call = count_at_last <= 1;
+                    dma_state.method += u32(n);
+                    dma_state.method_count -= u32(n);
+                    index += n;
+                    continue;
+                }
+            }
             auto const command_header = commands[index]; //can copy
             dma_state.dma_word_offset = u32(index * sizeof(u32));
             dma_state.is_last_call = dma_state.method_count <= 1;

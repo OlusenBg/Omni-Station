@@ -16,6 +16,7 @@
 #include "common/assert.h"
 #include "common/bit_field.h"
 #include "common/common_types.h"
+#include "common/ps4_fast_lock.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/query_cache/query_base.h"
@@ -169,7 +170,7 @@ protected:
     void UnregisterPending();
 
     ::Common::unordered_map<u64, ::Common::unordered_map<u32, QueryLocation>> cached_queries;
-    std::mutex cache_mutex;
+    Common::PS4FastMutex cache_mutex; // 1.1.0 gpu-fast-lock (std::mutex with gpu-fast-lock-off)
 
     struct QueryCacheBaseImpl;
     friend struct QueryCacheBaseImpl;

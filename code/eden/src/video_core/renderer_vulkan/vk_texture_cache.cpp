@@ -31,6 +31,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/formatter.h"
+#include "video_core/texture_cache/ps4_memory.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -247,6 +248,33 @@ constexpr VkBorderColor ConvertBorderColor(const std::array<float, 4>& color) {
         }
     }
     return allocator.CreateImage(image_ci);
+}
+
+// PS4 1.1.0 tex-oom-skip (texture_cache/ps4_memory.h): Image's constructor runs inside
+// SlotVector::insert, which is noexcept, so an out-of-memory exception from MakeImage aborts the
+// GPU thread at once (TotK, ps4-logs/totk-crash-1225b). With the flag, the out-of-memory result
+// is kept in `result` and an empty image returned; texture_cache.h JoinImages then erases the object
+// and either skips the texture (sampled) or throws the same error itself (anything else). Other
+// errors, and every error with the flag off, throw here as before.
+[[nodiscard]] vk::Image MakeImageOrOom(const Device& device, const MemoryAllocator& allocator,
+                                       const ImageInfo& info, std::span<const VkFormat> view_formats,
+                                       VkResult& result) {
+    result = VK_SUCCESS;
+#ifdef __OPENORBIS__
+    if (VideoCommon::PS4Mem::GetFlags().tex_oom_skip) {
+        try {
+            return MakeImage(device, allocator, info, view_formats);
+        } catch (const vk::Exception& exception) {
+            const VkResult r = exception.GetResult();
+            if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY) {
+                throw;
+            }
+            result = r;
+            return vk::Image{};
+        }
+    }
+#endif
+    return MakeImage(device, allocator, info, view_formats);
 }
 
 [[nodiscard]] vk::ImageView MakeStorageView(const vk::Device& device, u32 level, VkImage image,
@@ -978,6 +1006,26 @@ void TextureCacheRuntime::Finish() {
 StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
     return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
 }
+
+#ifdef __OPENORBIS__
+// 1.1.0 upload-oom-skip (agent AM): TotK's dev6 session ended on a 17 MiB staging buffer for a
+// texture upload that found no contiguous direct memory (largest free block 16 MiB): the throw
+// reached the GPU thread's top and aborted. The pool is unchanged when its CreateBuffer throws
+// (nothing is recorded before the buffer exists), so catching out-of-memory here is safe; any
+// other error still throws.
+bool TextureCacheRuntime::PS4TryUploadStagingBuffer(size_t size, StagingBufferRef& out) {
+    try {
+        out = staging_buffer_pool.Request(size, MemoryUsage::Upload, false);
+        return true;
+    } catch (const vk::Exception& exception) {
+        const VkResult r = exception.GetResult();
+        if (r != VK_ERROR_OUT_OF_DEVICE_MEMORY && r != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw;
+        }
+        return false;
+    }
+}
+#endif
 
 StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
     return staging_buffer_pool.Request(size, MemoryUsage::Download, deferred);
@@ -1877,9 +1925,14 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
              VAddr cpu_addr_)
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
       runtime{&runtime_},
-      original_image(MakeImage(runtime_.device, runtime_.memory_allocator, info,
-                               runtime->ViewFormats(info.format))),
+      original_image(MakeImageOrOom(runtime_.device, runtime_.memory_allocator, info,
+                                    runtime->ViewFormats(info.format), ps4_alloc_result)),
       aspect_mask(ImageAspectMask(info.format)) {
+    if (ps4_alloc_result != VK_SUCCESS) {
+        // PS4 1.1.0 tex-oom-skip: no VkImage; JoinImages erases this object before any use.
+        current_image = &Image::original_image;
+        return;
+    }
     if (IsPixelFormatASTC(info.format) && !runtime->device.IsOptimalAstcSupported()) {
         switch (Settings::values.accelerate_astc.GetValue()) {
         case Settings::AstcDecodeMode::Gpu:

@@ -406,6 +406,10 @@ bool FetchFile(const std::string& url, const Sink& sink, long long max_bytes, Fe
     return ok;
 }
 
+// 1.1.0 (agent BC): one request at a time over the PS4's HTTP library (the updater's check and the
+// diagnosis reports both start in the background when the launcher opens).
+std::mutex g_net_mutex;
+
 #ifdef __OPENORBIS__
 int g_http_ctx = -1;
 
@@ -464,8 +468,10 @@ std::string Location(int req) {
 }
 
 // One request; status, redirect target, body into sink. False: no usable answer.
+// 1.1.0 (agent BC): post_body non-null: a POST of that body (Content-Type: application/json) instead
+// of a GET; timeout_s > 0: that many seconds for each step instead of the updater's 10/15/30/30.
 bool FetchOnce(const std::string& url, const char* accept, const Sink& sink, long long max_bytes, Fetched& r,
-               std::string& redirect) {
+               std::string& redirect, const std::string* post_body = nullptr, int timeout_s = 0) {
     const bool https = StartsWith(url, "https://");
     const std::string agent = std::string("Omni-Station/") + ps4_running_version();
     const int tmpl = sceHttpCreateTemplate(g_http_ctx, agent.c_str(), 2 /* HTTP/1.1 */, 1);
@@ -473,10 +479,11 @@ bool FetchOnce(const std::string& url, const char* accept, const Sink& sink, lon
         r.error = "template " + std::to_string(tmpl);
         return false;
     }
-    sceHttpSetResolveTimeOut(tmpl, 10 * 1000 * 1000);
-    sceHttpSetConnectTimeOut(tmpl, 15 * 1000 * 1000);
-    sceHttpSetSendTimeOut(tmpl, 30 * 1000 * 1000);
-    sceHttpSetRecvTimeOut(tmpl, 30 * 1000 * 1000);
+    const uint32_t step_us = timeout_s > 0 ? uint32_t(timeout_s) * 1000u * 1000u : 0u;
+    sceHttpSetResolveTimeOut(tmpl, step_us ? step_us : 10 * 1000 * 1000);
+    sceHttpSetConnectTimeOut(tmpl, step_us ? step_us : 15 * 1000 * 1000);
+    sceHttpSetSendTimeOut(tmpl, step_us ? step_us : 30 * 1000 * 1000);
+    sceHttpSetRecvTimeOut(tmpl, step_us ? step_us : 30 * 1000 * 1000);
     sceHttpSetAutoRedirect(tmpl, 0); // redirects are followed below (each one checked and traced)
     char line[200];
     if (https) {
@@ -490,13 +497,18 @@ bool FetchOnce(const std::string& url, const char* accept, const Sink& sink, lon
     }
     bool ok = false;
     const int conn = sceHttpCreateConnectionWithURL(tmpl, url.c_str(), true);
-    const int req = conn >= 0 ? sceHttpCreateRequestWithURL(conn, 0 /* GET */, url.c_str(), 0) : -1;
+    const int req = conn >= 0 ? sceHttpCreateRequestWithURL(conn, post_body ? 1 /* POST */ : 0 /* GET */, url.c_str(),
+                                                            post_body ? uint64_t(post_body->size()) : 0)
+                              : -1;
     if (conn < 0 || req < 0) {
         snprintf(line, sizeof(line), "bad URL (connection %#x, request %#x)", unsigned(conn), unsigned(req));
         r.error = line;
     } else {
         sceHttpAddRequestHeader(req, "Accept", accept, 0 /* overwrite */);
-        const int sent = sceHttpSendRequest(req, nullptr, 0);
+        if (post_body)
+            sceHttpAddRequestHeader(req, "Content-Type", "application/json", 0 /* overwrite */);
+        const int sent = post_body ? sceHttpSendRequest(req, post_body->data(), post_body->size())
+                                   : sceHttpSendRequest(req, nullptr, 0);
         int status = 0;
         if (sent < 0) {
             int32_t ssl_err = 0;
@@ -575,11 +587,13 @@ bool Fetch(std::string url, const char* accept, const Sink& sink, long long max_
         if (StartsWith(url, "file://"))
             return FetchFile(url, sink, max_bytes, r);
 #ifdef __OPENORBIS__
+        std::unique_lock net_lock(g_net_mutex); // (1.1.0 agent BC)
         if (!NetInit(r.error))
             return false;
         std::string redirect;
         r = Fetched{};
         const bool ok = FetchOnce(url, accept, sink, max_bytes, r, redirect);
+        net_lock.unlock();
         if (!ok || redirect.empty())
             return ok;
         if (redirect[0] == '/') { // a path on the same server
@@ -597,6 +611,49 @@ bool Fetch(std::string url, const char* accept, const Sink& sink, long long max_
     }
     r.error = "too many redirects";
     return false;
+}
+
+// 1.1.0 (agent BC): POST a JSON body once (diagnosis.cpp's reports). https:// only, unless allow_plain
+// (the dev test URL): then http:// too, and file:// writes the body to that file (tools/menu-test).
+// No redirects followed. Returns the HTTP status (0: no answer, error says why).
+int PostJson(const std::string& url, const std::string& body, int timeout_s, bool allow_plain, std::string& error) {
+    const bool https = StartsWith(url, "https://");
+    if (!https && !(allow_plain && (StartsWith(url, "http://") || StartsWith(url, "file://")))) {
+        error = "refused a non-HTTPS address";
+        return 0;
+    }
+    if (StartsWith(url, "file://")) {
+        FILE* f = fopen(url.substr(7).c_str(), "w");
+        if (!f) {
+            error = "can't write the test file";
+            return 0;
+        }
+        const bool ok = fwrite(body.data(), 1, body.size(), f) == body.size();
+        fclose(f);
+        return ok ? 200 : 0;
+    }
+#ifdef __OPENORBIS__
+    std::lock_guard net_lock(g_net_mutex);
+    Fetched r;
+    if (!NetInit(r.error)) {
+        error = r.error;
+        return 0;
+    }
+    std::string redirect;
+    std::string answer;
+    FetchOnce(url, "application/json",
+              [&](const void* d, size_t n, long long) {
+                  answer.append(static_cast<const char*>(d), n);
+                  return true;
+              },
+              4096, r, redirect, &body, timeout_s);
+    error = r.error;
+    return r.status;
+#else
+    (void)timeout_s;
+    error = "no network in this build";
+    return 0;
+#endif
 }
 
 // --- The release -----------------------------------------------------------------------------
@@ -1124,7 +1181,10 @@ bool Tick(uint32_t pressed) {
                 body += std::string(Tr("What's new:")) + "\n" + notes + "\n\n";
             g_can_install = false; // (0.9.0 agent Y: a flag - the body is translated now)
             if (!ReleaseKey(key, test_key)) {
-                body += Tr("This build can't install updates by itself. Install the new version's .pkg by hand.");
+                // 1.1.0 (agent AF): names both versions ({1} the new one, {2} the running one).
+                body += TrF("A newer version (v{1}) is out, but this build (v{2}) can't install it by itself. "
+                            "Install the new version's .pkg by hand.",
+                            rel.version, RunningVersion());
                 Dialog(TrF("Omni-Station {} is available", rel.version), body, N_("OK"), nullptr);
             } else if (rel.eboot.url.empty() || rel.sig.url.empty()) {
                 body += Tr("This release can't be installed from here. Install its .pkg by hand.");
@@ -1241,6 +1301,16 @@ bool ps4_updater_tick(uint32_t pressed) {
 void ps4_updater_check_now() {
     upd::Trace("Settings: check for updates");
     upd::StartCheck(true);
+}
+
+int ps4_http_post_json(const char* url, const char* body, size_t size, int timeout_s, bool allow_plain, char* error,
+                       size_t error_size) {
+    std::string why;
+    const int status = upd::PostJson(url ? url : "", std::string(body ? body : "", body ? size : 0), timeout_s,
+                                     allow_plain, why);
+    if (error && error_size)
+        snprintf(error, error_size, "%s", why.c_str());
+    return status;
 }
 
 const char* ps4_updater_settings_value() {

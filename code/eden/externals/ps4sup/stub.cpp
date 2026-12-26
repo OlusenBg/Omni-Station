@@ -125,6 +125,23 @@ extern "C" void ps4_jit_compile_stat(unsigned long long ticks) {
 extern "C" void ps4_fault_bench_result(double us) {
     g_bench_us.store(us, std::memory_order_relaxed);
 }
+// 1.1.0 (agent AG): running totals for the frame profile (sampler.cpp, logs/frametime.log):
+// [0] us compiling JIT blocks, [1] blocks compiled, [2] us in the JIT fault handler, [3] faults it
+// handled, [4] fastmem faults counted, [5] Vulkan pipelines built, [6] the boot-time signal round
+// trip in ns (0: not measured). Plain loads: cheap, from the sampler thread once a second.
+extern "C" void ps4_profile_jit_counters(unsigned long long* out, int n) {
+    static const double tsc_us = double(sceKernelGetTscFrequency()) / 1e6;
+    const unsigned long long v[7] = {
+        tsc_us > 0 ? (unsigned long long)(double(g_compile_ticks.load(std::memory_order_relaxed)) / tsc_us) : 0,
+        g_compiles.load(std::memory_order_relaxed),
+        tsc_us > 0 ? (unsigned long long)(double(g_fault_handler_ticks.load(std::memory_order_relaxed)) / tsc_us) : 0,
+        g_fault_handled.load(std::memory_order_relaxed),
+        ps4_fastmem_faults.load(std::memory_order_relaxed),
+        ps4_pipelines_built.load(std::memory_order_relaxed),
+        (unsigned long long)(g_bench_us.load(std::memory_order_relaxed) * 1000.0)};
+    for (int i = 0; i < n && i < 7; i++)
+        out[i] = v[i];
+}
 
 // 0.4.0 (agent R, /data/switch-emu/jit-fault-regions, off by default): which guest memory the JIT
 // faults hit - per 1 MiB region, all kinds and "unmappable-16K" (kind 4) - printed with the fault
@@ -210,12 +227,98 @@ static void ps4_fault_regions_report() {
     ps4_boot_trace(line);
 }
 
-static std::atomic<unsigned long long> g_jit_counts[9];
+// 1.1.0 (agent AU): which guest blocks fault, per 5 s window - the faulting block's guest PC (the
+// "jit: 1.1.0 fault blocks" line next to the fault detail line). Always on: it only runs on JIT
+// faults. Lock-free open addressing like the region table (signal handlers on several threads);
+// cleared after each report (a race there only loses a count).
+namespace {
+constexpr int kPcSlots = 1024;
+struct PcSlot {
+    std::atomic<unsigned long long> key{0}; // guest PC + 1; 0 = free
+    std::atomic<unsigned> all{0}, marked{0}, old_copy{0}, invalidated{0}, unmappable{0};
+    std::atomic<unsigned long long> first{0}; // the first guest address that faulted in it
+};
+PcSlot g_pcs[kPcSlots];
+std::atomic<unsigned> g_pcs_dropped{0};
+} // namespace
+
+extern "C" void ps4_fault_pc_note(unsigned long long guest_pc, unsigned long long guest_address, int kind, int what) {
+    const unsigned long long key = guest_pc + 1;
+    unsigned idx = unsigned((key * 0x9E3779B97F4A7C15ull) >> 54) % kPcSlots;
+    for (int probe = 0; probe < 32; probe++, idx = (idx + 1) % kPcSlots) {
+        PcSlot& slot = g_pcs[idx];
+        unsigned long long cur = slot.key.load(std::memory_order_relaxed);
+        if (cur == 0 && slot.key.compare_exchange_strong(cur, key, std::memory_order_relaxed)) {
+            slot.first.store(guest_address, std::memory_order_relaxed);
+            cur = key;
+        }
+        if (cur == key) {
+            slot.all.fetch_add(1, std::memory_order_relaxed);
+            if (what & 1)
+                slot.marked.fetch_add(1, std::memory_order_relaxed);
+            if (what & 2)
+                slot.old_copy.fetch_add(1, std::memory_order_relaxed);
+            if (what & 4)
+                slot.invalidated.fetch_add(1, std::memory_order_relaxed);
+            if (kind == 4)
+                slot.unmappable.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_pcs_dropped.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void ps4_fault_pcs_report() {
+    struct Top {
+        unsigned long long key, first;
+        unsigned all, marked, old_copy, invalidated, unmappable;
+    };
+    constexpr int kTop = 6;
+    Top top[kTop] = {};
+    int used = 0;
+    for (auto& slot : g_pcs) {
+        const unsigned long long key = slot.key.load(std::memory_order_relaxed);
+        if (key == 0)
+            continue;
+        const Top t{key,
+                    slot.first.load(std::memory_order_relaxed),
+                    slot.all.exchange(0, std::memory_order_relaxed),
+                    slot.marked.exchange(0, std::memory_order_relaxed),
+                    slot.old_copy.exchange(0, std::memory_order_relaxed),
+                    slot.invalidated.exchange(0, std::memory_order_relaxed),
+                    slot.unmappable.exchange(0, std::memory_order_relaxed)};
+        slot.key.store(0, std::memory_order_relaxed);
+        used++;
+        int at = kTop;
+        while (at > 0 && top[at - 1].all < t.all)
+            at--;
+        if (at < kTop) {
+            for (int i = kTop - 1; i > at; i--)
+                top[i] = top[i - 1];
+            top[at] = t;
+        }
+    }
+    const unsigned dropped = g_pcs_dropped.exchange(0, std::memory_order_relaxed);
+    if (used == 0)
+        return;
+    char line[900];
+    int at = snprintf(line, sizeof(line),
+                      "jit: 1.1.0 fault blocks (%d blocks faulted, %u not counted); top guest PCs: faults (new marks / in old "
+                      "copies / invalidations / unmappable), first guest address:",
+                      used, dropped);
+    for (int i = 0; i < kTop && top[i].all != 0 && at < int(sizeof(line)) - 110; i++)
+        at += snprintf(line + at, sizeof(line) - size_t(at), " %#llx %u (%u/%u/%u/%u) %#llx%s", top[i].key - 1, top[i].all,
+                       top[i].marked, top[i].old_copy, top[i].invalidated, top[i].unmappable, top[i].first,
+                       i < kTop - 1 ? ";" : "");
+    ps4_boot_trace(line);
+}
+
+static std::atomic<unsigned long long> g_jit_counts[14];
 static std::atomic<long long> g_report_last_ms{0};
 static std::atomic<unsigned long long> g_report_faults{0}; // fault events since the last report
 
 extern "C" void ps4_jit_fault_stats(int event) {
-    if (event < 0 || event > 8)
+    if (event < 0 || event > 13)
         return;
     g_jit_counts[event].fetch_add(1, std::memory_order_relaxed);
     if (event <= 2)
@@ -226,7 +329,7 @@ extern "C" void ps4_jit_fault_stats(int event) {
 static void ps4_fault_report_maybe() {
     auto& counts = g_jit_counts;
     auto& last_ms = g_report_last_ms;
-    static unsigned long long last[9] = {};
+    static unsigned long long last[14] = {};
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
     const long long ms = static_cast<long long>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
@@ -237,8 +340,8 @@ static void ps4_fault_report_maybe() {
         return; // another thread reports
     if (prev == 0)
         return; // first event: start the 5 s window
-    unsigned long long c[9];
-    for (int i = 0; i < 9; i++)
+    unsigned long long c[14];
+    for (int i = 0; i < 14; i++)
         c[i] = counts[i].load(std::memory_order_relaxed);
     const bool any_fault = g_report_faults.exchange(0, std::memory_order_relaxed) != 0;
     char line[512];
@@ -282,6 +385,18 @@ static void ps4_fault_report_maybe() {
         ps4_boot_trace(line);
     if (any_fault && FaultRegionsOn())
         ps4_fault_regions_report();
+    if (any_fault) {
+        // 1.1.0 (agent AU): what the new fault handling did in this window (jit-base-mark,
+        // jit-stale-fault), then the blocks that faulted most.
+        snprintf(line, sizeof(line),
+                 "jit: 1.1.0 fault handling in %lld ms: %llu base marks (jit-base-mark), %llu old-copy faults kept the "
+                 "current copy, %llu dispatch entries cleared (jit-stale-fault); %llu unmappable faults at SP-based "
+                 "accesses (%llu so far; jit-sp-pagetable %s)",
+                 ms - prev, c[11] - last[11], c[9] - last[9], c[10] - last[10], c[12] - last[12], c[12],
+                 c[13] != 0 ? (c[13] != last[13] ? "switched ON in this window" : "on") : "waiting or off");
+        ps4_boot_trace(line);
+        ps4_fault_pcs_report();
+    }
     for (int i = 0; i < 5; i++)
         last_kind[i] = kind[i];
     last_lock = lock;
@@ -290,7 +405,7 @@ static void ps4_fault_report_maybe() {
     last_handled = handled;
     last_cticks = cticks;
     last_compiles = compiles;
-    for (int i = 0; i < 9; i++)
+    for (int i = 0; i < 14; i++)
         last[i] = c[i];
 }
 
@@ -349,18 +464,34 @@ extern "C" bool ps4_is_boost_mode() {
 extern "C" int32_t sceKernelAvailableDirectMemorySize(off_t start, off_t end, size_t alignment, off_t* out_start,
                                                       size_t* out_size);
 extern "C" size_t sceKernelGetDirectMemorySize();
-extern "C" unsigned long long ps4_direct_memory_free() {
-    static std::atomic<unsigned long long> s_free{~0ull};
-    static std::atomic<long long> s_when{0};
+static std::atomic<unsigned long long> s_dmem_free{~0ull};
+static std::atomic<long long> s_dmem_when{0};
+
+static long long DmemNowMs() {
     timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    const long long ms = (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
-    if (ms - s_when.load(std::memory_order_relaxed) >= 500) {
-        s_when.store(ms, std::memory_order_relaxed);
-        off_t at = 0;
-        size_t size = 0;
-        if (sceKernelAvailableDirectMemorySize(0, off_t(sceKernelGetDirectMemorySize()), 16 * 1024, &at, &size) == 0)
-            s_free.store(size, std::memory_order_relaxed);
+    return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void DmemRefresh(long long ms) {
+    s_dmem_when.store(ms, std::memory_order_relaxed);
+    off_t at = 0;
+    size_t size = 0;
+    if (sceKernelAvailableDirectMemorySize(0, off_t(sceKernelGetDirectMemorySize()), 16 * 1024, &at, &size) == 0)
+        s_dmem_free.store(size, std::memory_order_relaxed);
+}
+
+extern "C" unsigned long long ps4_direct_memory_free() {
+    const long long ms = DmemNowMs();
+    if (ms - s_dmem_when.load(std::memory_order_relaxed) >= 500) {
+        DmemRefresh(ms);
     }
-    return s_free.load(std::memory_order_relaxed);
+    return s_dmem_free.load(std::memory_order_relaxed);
+}
+
+// 1.1.0 alloc-guard (video_core/texture_cache/ps4_memory.h): the same figure read now, not up to 500 ms
+// old (TotK's outdoor load took ~190 MiB in 0.3 s). One kernel call; it also refreshes the cached value.
+extern "C" unsigned long long ps4_direct_memory_free_now() {
+    DmemRefresh(DmemNowMs());
+    return s_dmem_free.load(std::memory_order_relaxed);
 }

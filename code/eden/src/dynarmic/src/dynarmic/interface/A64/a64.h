@@ -126,6 +126,11 @@ public:
     /// the resulting instructions as a vector of their string representations.
     std::string Disassemble() const;
 
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+    /// 1.1.0 (agent AV) host tests only: look up or compile the block at the current PC without running it.
+    const void* PS4TestCompile();
+#endif
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

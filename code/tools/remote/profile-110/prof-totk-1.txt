@@ -1,0 +1,20 @@
+id prof-totk-1
+log 1.1.0 profile: The Legend of Zelda Tears of the Kingdom [0100F2C0115B6000][v0].xci, 10 min in game
+flag profiler-on on
+launch The Legend of Zelda Tears of the Kingdom [0100F2C0115B6000][v0].xci
+wait 120
+press A
+wait 10
+press A
+wait 30
+press A
+wait 5
+press A
+wait 120
+screenshot prof-totk-1-in
+wait 300
+screenshot prof-totk-1-5
+wait 300
+screenshot prof-totk-1-10
+quit
+flag profiler-on off

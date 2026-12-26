@@ -30,12 +30,15 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/string_util.h"
+#include "common/thread.h"
 #include "common/sparse_large_vector.h"
 #include "common/cpu_features.h"
 #include "common/x64/rdtsc.h"
 #include "core/core.h"
 #include "core/file_sys/romfs.h"
 #include "core/file_sys/vfs/vfs.h"
+#include "core/file_sys/control_metadata.h" // 1.1.0 (agent BC): the game's version for diagnosis reports
+#include "core/file_sys/patch_manager.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/perf_stats.h"
 #include "core/core_timing.h"
@@ -117,6 +120,7 @@ extern "C" int ps4_thread_cpu_report(char* out, int cap); // externals/ps4sup/sa
 extern "C" void ps4_heap_usage(unsigned long long* main_used, unsigned long long* main_size,
                                unsigned long long* overflow_used, unsigned long long* overflow_size); // dps4/ps4_runtime.cpp
 extern "C" void ps4_heap_census_dump(const char* why); // dps4/ps4_runtime.cpp (0.8.2 heap-census; no-op without the flag)
+extern "C" void ps4_dmem_top_report(const char* why); // dps4/ps4_runtime.cpp (1.1.0 dmem-top / heap-mid-map)
 // externals/ps4sup/dps4/ps4_runtime.cpp (DolphinPS4)
 extern "C" int ps4_exec_probe();
 extern "C" const char* ps4rt_heap_source(void);
@@ -846,6 +850,8 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     // Dev builds (externals/ps4sup/ps4_dev.cpp): notes which program this is, and the installed one
     // switches to a newer build in /data/switch-emu/dev before anything heavy starts.
     ps4_dev_startup(argc, argv);
+    // 1.2.0 (agent BJ): core6-off also covers the main thread and the threads it creates.
+    Common::Ps4MainThreadStart();
     {
         pthread_attr_t attr;
         void* stack_addr = nullptr;
@@ -1407,6 +1413,19 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
         if (ps4_program_index <= 0) // a sub-program's title isn't the file's (0.9.0-dev3)
             PS4CacheTitle(state->system, filepath);
         ps4_library_note_read(filepath.c_str(), true); // 0.8.0: it loaded - not unreadable
+        // 1.1.0 (agent BC): the game's title ID, version (with its update) and name, for the opt-in
+        // diagnosis reports (ps4sup/diagnosis.cpp reads this line back from boot-trace.prev.log).
+        {
+            const u64 diag_id = state->system.GetApplicationProcessProgramID();
+            const FileSys::PatchManager diag_pm(diag_id, state->system.GetFileSystemController(),
+                                                state->system.GetContentProvider());
+            const auto diag_meta = diag_pm.GetControlMetadata();
+            const std::string diag_version = diag_meta.first ? diag_meta.first->GetVersionString() : std::string();
+            const std::string diag_title = diag_meta.first ? diag_meta.first->GetApplicationName() : std::string();
+            PS4_TRACE("diagnosis: game {:016X} version {} title {}", diag_id,
+                      diag_version.empty() ? std::string("unknown") : diag_version,
+                      diag_title.empty() ? std::string("unknown") : diag_title);
+        }
 #ifdef __OPENORBIS__
         if (struct stat st; stat("/data/switch-emu/romfs-test", &st) == 0)
             RomfsSelfTest(state->system, filepath, "/data/switch-emu/logs/romfs-hashes.txt");
@@ -1668,8 +1687,18 @@ skip_controller_mapping:
 
     PS4_TRACE("main: running emulation");
 #ifdef __OPENORBIS__
-    if (struct stat st; stat("/data/switch-emu/profile", &st) == 0)
-        ps4_sampler_start();
+    {
+        // The launcher's Profiler setting writes "profile" (rewritten at every game start); 1.1.0
+        // (agent AG): "profiler-on" turns it on too and is never rewritten by the launcher, so a
+        // remote script can use it ("flag profiler-on on" before "launch").
+        struct stat st;
+        const bool setting = stat("/data/switch-emu/profile", &st) == 0;
+        const bool flag = stat("/data/switch-emu/profiler-on", &st) == 0;
+        PS4_TRACE("profiler: {} (setting {}, flag file profiler-on {})", setting || flag ? "on" : "off",
+                  setting ? "on" : "off", flag ? "on" : "off");
+        if (setting || flag)
+            ps4_sampler_start();
+    }
 #endif
     state->system.DeviceMemory().buffer.LogFastmemStats("emulation start");
     PS4_STAGE("Running {} (null renderer: no picture, output on the right)", filepath);
@@ -2106,6 +2135,7 @@ extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
             PS4_TRACE("heap: main {} of {} MiB in use, overflow {} of {} MiB", main_used >> 20, main_size >> 20,
                       overflow_used >> 20, overflow_size >> 20);
             ps4_heap_census_dump("30 s");
+            ps4_dmem_top_report("30 s"); // 1.1.0: placement and the free blocks' offsets
             PS4PlaySave();
         }
         g_ps4_last_perf = fmt::format("Frame rate: {:.0f} fps (last 5 s)", perf.average_game_fps);

@@ -42,6 +42,136 @@ While a game runs, `boot-trace.log` gets a `perf:` line every 5 seconds (frame r
 speed and share of time waiting for the GPU) and a `frame:` line for every unusually long frame,
 with the fastmem faults and new shaders since the previous one.
 
+### Profiling (1.2.0)
+
+The profiler also writes `/data/switch-emu/logs/frametime.log`: once a second, where the PS4's
+CPU time went, and every 10 seconds which PS4 core each thread ran on.
+`tools/profile-report.py` turns that file and `samples.log` into one ranked report per game.
+
+**Turning it on.** Use the Profiler setting, or create the flag file
+`/data/switch-emu/profiler-on`. The launcher rewrites `profile` at every game start, but it never
+touches `profiler-on`, so a remote script can use it. Both are read when the game starts. The
+boot trace says `profiler: on (setting ..., flag file profiler-on ...)`. Related flag files:
+
+| File | Effect |
+|---|---|
+| `profiler-on` | Turns the profiler on, whatever the setting says |
+| `profile-hz` | Holds a number from 50 to 1000: samples per second per thread (default 1000, in practice about 500). Lower it if the profiler costs too much fps |
+| `profile-no-chains` | No call chains (cheaper, but the report can't say what the waits were for) |
+| `profile-guest` | Guest-function `gfn` lines (opt-in, see 0.5.0) |
+
+**`frametime.log`.** Lines starting with `#` are the header: version, game file, what was
+available. After that come three kinds of line.
+
+- **`sec` lines**, one a second, as `key=value` words:
+  - `fps`, `frames`, and `ft_avg` / `ft_p95` / `ft_max`: the game's frame times in ms for that
+    second, from `PerfStats::EndGameFrame`. A second without any frame has `no_frame_ms` instead.
+  - `cores=88/89/90/3`: CPU use of each emulated core (`CPUCore_N`). The busiest one usually sets
+    the game's speed.
+  - `<group>_busy`: the group's CPU use, from each thread's own CPU clock, in % of one PS4 core,
+    summed over the group's threads. Groups: `core`, `gputhr` (the GPU emulation thread), `vk`
+    (Vulkan worker, present and fence threads), `shader` (pipeline builders, texture decoder), `hle`
+    (service threads), `prof` (sampler and watchdog: the profiler's own cost), `other`.
+  - `<group>_<kind>`: for `core`, `gputhr` and `vk`, the share of that group's samples of each
+    kind, in the same units:
+    - `jit`: game code in the JIT's code caches.
+    - `disp`: the code cache's prelude (dynarmic's dispatcher, exits and thunks).
+    - `eden`: the emulator's own code.
+    - `lock`: in `pthread_mutex_lock` or a rwlock.
+    - `wait`: in a condition variable, semaphore, barrier, sleep, yield, poll or select.
+    - `gpuwait`: in `sceKernelWaitEqueue`, where Mesa's winsys waits for the GPU.
+    - `sys`: any other system call.
+  - `<group>_preempt`: an estimate of the time a thread was ready but not running (samples in its
+    own code minus its CPU clock).
+  - `core_missed`: the share of signals that never arrived. That happens when a thread didn't run
+    for a whole sampling period.
+  - `proc_busy`: the whole app's CPU use (the process CPU clock). `unreg_busy` is the part used by
+    threads the profiler doesn't know by name.
+  - `compile_ms`, `compiles`: JIT compile time and blocks compiled, per second.
+  - `faults`, `fault_ms`: fastmem faults, and their estimated cost (signal round trip plus handler).
+  - `pipelines`: new Vulkan pipelines.
+  - `svc`, `ipc`: supervisor calls, and of those the HLE service requests.
+  - `gpu_busy`: how busy the PS4 GPU was, in %.
+  - `gpu_hostwait`: the share of time the presenter waited for the GPU, as in the `perf:` line.
+- **`place` lines**, every 10 s, one per thread that ran at least 2% of the time:
+  - `running`: the share of samples taken while it was in its own code
+  - its priority and affinity mask
+  - `on=core:share`: which PS4 cores it ran on, from `sceKernelGetCurrentCpu` in the signal handler
+- **`coreload` lines**, every 10 s: each PS4 core's load from the named threads, with its top
+  three threads.
+
+**How exact these figures are.**
+
+- `busy`, `fps` and the frame times are measured, not estimated.
+- The `<kind>` shares are sampled. At ~500 samples a second, one second of one thread is ±2-4
+  points, so read them over tens of seconds, as the report does.
+- Waiting threads are sampled too. On a thread that is 40% busy, `wait` + `lock` + `gpuwait`
+  ≈ 60 is time spent blocked, not CPU time.
+- `preempt` is a rough estimate. It also absorbs differences between the sampled and the measured
+  time.
+- `gpu_busy` comes from GPU timestamps that the winsys writes around every submission: the
+  command processor's clock when it starts the submission and the bottom-of-pipe time when all its
+  work is done. It is the union of those intervals divided by the time from the first start to the
+  last end (`ac_ps4_get_gpu_busy`).
+  - It is an upper bound: a submission counts as busy for its whole length, even when only part
+    of the GPU is working or it waits on a semaphore.
+  - Flips are not counted.
+  - The header's `GPU timestamp clock ~N MHz` line, written once after 20 s, checks that the
+    timestamps are being written.
+  - Below ~50% there is GPU time left for frame generation. Above ~80% the GPU itself limits the
+    scene.
+- The `place` and `coreload` lines only see samples taken in the app's own code (time inside
+  system calls is not counted), so they understate the load a little.
+
+**The report.** Copy both logs from the same run, then pass the same build's ELF. Without an ELF,
+the report has no function names.
+
+```sh
+tools/profile-report.py samples.log frametime.log out/eden-cli-v1.2.0-devN.elf [--skip 60] [--game "TotK"]
+```
+
+`llvm-symbolizer` on the PC is enough, so this runs outside the container too. The report has:
+
+- the speed figures
+- a "where the time goes" table with % of a core and ms per frame for each group and kind; the
+  emulator's own code is split by function into JIT compiler, fastmem faults, memory slow path,
+  scheduler, HLE, GPU commands, buffer and texture cache, shaders, RADV and so on
+- what the waits were for, from the call chains
+- the core placement
+- the hottest functions per group, and how spread out the JIT samples are
+- a ranked list of likely optimisation targets, with the GPU-headroom verdict
+
+`--skip` leaves out the loading at the start; the default is 60 s.
+
+**Remote run, one game.** Each run truncates both logs at the start, so pull them before starting
+the next game. Example for Tears of the Kingdom (the presses get from the title screen into the
+game):
+
+```
+id prof-totk-1
+flag profiler-on on
+launch The Legend of Zelda Tears of the Kingdom [0100F2C0115B6000][v0].xci
+wait 120
+press A
+wait 10
+press A
+wait 30
+press A
+wait 5
+press A
+wait 120
+screenshot prof-totk-in
+wait 600
+screenshot prof-totk-10
+quit
+flag profiler-on off
+```
+
+After the script finishes, download `logs/frametime.log`, `logs/samples.log` and
+`logs/boot-trace.log`. The boot trace has the `perf:` lines and shows which build ran. To check
+the profiler's cost, run the same script without the `flag profiler-on on` line and compare the
+`perf:` lines' fps over the same stretch of time.
+
 ## Settings files
 
 The launcher stores settings as files in `/data/switch-emu/`, which the emulator reads when it starts:
@@ -59,6 +189,7 @@ The launcher stores settings as files in `/data/switch-emu/`, which the emulator
 | `gpu-high` | GPU accuracy High |
 | `cross-is-a` | Button layout Cross = A |
 | `profile` | Profiler |
+| `profiler-on` | (1.2.0, create by hand or with a remote `flag`) the profiler on whatever the setting says; never rewritten by the launcher. See "Profiling (1.2.0)" |
 | `launcher.txt` | The launcher's own settings: `layout`, `sort`, `saver`, `remote`, and (0.8.2) `ui` - Settings > Launcher > Interface, 1 New (default), 0 Old. Read again by the splash, the loading screen and the Home menu at each start |
 | `new-ui-off` | (0.8.2, off switch, create by hand) keeps the Old interface whatever `ui` says - e.g. if the New one ever fails to draw |
 
@@ -104,6 +235,14 @@ thread again (~10 ms each, ~300 ms of every start). Default: they are queued too
 `SDL_AppInit` (trace line `trace: ... 0.8.2 early lines queued ...`).
 
 `no-descriptor-buffer` was removed in 0.8.2 (it never had an effect: the PS4 driver has no descriptor buffers).
+
+JIT code cache (1.2.0; read once when a game starts; trace lines `settings: jit 0.4.0 P / 1.1.0 AX: ...` and
+`jit: shared code cache N MiB ...`):
+
+| File | Meaning |
+|---|---|
+| `jit-shared-cache-off` | Off switch: one code cache per core again (64/64/64/16 MiB, `jit-cache-mb` applies). Default since 1.2.0: one cache shared by all cores of a 64-bit game, 256 MiB asked and stepped down by 8 MiB until 288 MiB of flexible memory stays free (at worst 160 MiB, the old 48+48+48+16). TotK walking: 7.4 -> 10.2 fps, compile storms 36% -> 1% of seconds. 32-bit (A32) games such as MK8D, single-core mode and the Accurate/Paranoid/Debugging CPU presets keep per-core caches |
+| `jit-shared-cache` | Optional size in MiB, 64-256 (`flagtext jit-shared-cache 224`); an empty file = the default 256. Before 1.2.0 this file turned the shared cache on |
 
 Settings like multi-core and fastmem only take effect in a new process. **Run all benchmarks**
 therefore restarts the app between its configurations and adds a line per run to
@@ -321,6 +460,7 @@ Safety:
 | The system refuses the LoadExec | `dev: LoadExec ... failed 0x...` in `boot-trace.log`, renamed `eboot.bad`, the installed program goes on |
 | It hangs while starting | Not caught: close the app by hand (L1 at the next start skips it) |
 | L1 held while the app starts | The installed program, for this session (until the next start from the home screen or a new upload) |
+| Older than the installed version | `info.txt`'s version has lower numbers than `/app0/version.txt` (`0.9.0-dev4` under `1.0.0`): not used, the file is kept. Only the numbers count: `1.2.0-dev3` over an installed `1.2.0` runs (1.2.0; the updater still treats it as older). A label such as `dev-1225-101500` always runs |
 
 Settings > Tools > Dev build shows `Off`, the running dev build's version and date, `<version>
 (next restart)`, `Arriving...`, `Skipped this session`, `Bad (crashed at start)` / `Bad

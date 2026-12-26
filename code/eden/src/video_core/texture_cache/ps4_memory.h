@@ -79,8 +79,74 @@
 //  heap-trim         [heap-trim-off, heap-trim-periodic-off] (ps4_runtime.cpp) the overflow heaps'
 //                    free ends go back to the kernel: on the GPU's out-of-memory path, and every >= 5 s
 //                    from the GPU thread while the largest free block is under 1 GiB (MaybeTrimHeap).
-//  vma-block-mb      (opt-in, A/B; vulkan_common/vulkan_device.cpp) a number of MiB: VMA's block size
-//                    for every heap (default 64 MiB, and 128 MiB = 1/8 for the 1 GiB GTT heap).
+//  vma-block-mb      (vulkan_common/vulkan_device.cpp) a number of MiB: VMA's block size for every heap.
+//                    1.1.0: 16 MiB by default (TotK); the file sets another size; the file
+//                    vma-block-mb-off brings back 64 MiB (128 MiB = 1/8 for the 1 GiB GTT heap).
+
+// 1.1.0 (agent AI; TotK's opening movie ran direct memory out: emulated DRAM grew ~6 MiB/s while
+// mem-guard2 counted 741 MiB of VMA slack as "available" and evicted nothing; ps4-logs/totk-crash-1225):
+//  dram-guard        [dram-guard-off] (texture_cache.h PS4Guard2) DRAM-pressure mode: when the largest free
+//                    block of direct memory is under kDramGuardTrigger (192 MiB), or a DRAM chunk
+//                    commit failed (common/host_memory.cpp, dram-commit-wait) in the last 5 s, the
+//                    guard evicts up to the target counting only the largest free block (slack
+//                    can't hold emulated DRAM): images with their own VkDeviceMemory first (they
+//                    give direct memory back once the GPU is done), then the usual oldest-first
+//                    order, same protection rules; at the next run it frees VMA's empty blocks
+//                    (the gpu-oom-relief code, vma_trim). Backs off (2 -> 16 s) while it doesn't help.
+//  dram-commit-wait  [dram-commit-wait-off] (common/host_memory.cpp) a failed DRAM commit waits up to 3 s
+//                    (50 ms steps, no lock held) for the guard instead of crashing at once.
+
+// 1.1.0 (agent AK; TotK crashed when gameplay started: its 1024x1024 x 121-layer ASTC 8x8 array, 171 MiB as
+// BC3, had been evicted by dram-guard and could not be created again, the largest free block being 168 MiB;
+// ps4-logs/totk-crash-1225b):
+//  tex-oom-skip      [tex-oom-skip-off] (texture_cache.h JoinImages, vk_texture_cache.cpp Image) a SAMPLED
+//                    texture (TIC, CreateImageView) whose image can't get GPU memory even after gpu-oom-relief
+//                    is skipped: the shader sees the null texture (black) instead of the GPU thread aborting
+//                    on VK_ERROR_OUT_OF_DEVICE_MEMORY. Retried at the next table refresh after 2 s, the wait
+//                    doubling to 32 s while it keeps failing (each try can stall ~0.4 s in the relief).
+//                    Render targets, blits and DMA images still abort as before (they have no safe stand-in).
+//                    Line "gpumem: 1.1.0 tex-oom-skip: ..." (format, size, layers, levels, guest/host bytes).
+
+// 1.1.0 (agent AM; TotK dev6 played ~40 min, then a texture upload's 17 MiB staging buffer found no
+// contiguous direct memory and aborted the GPU thread; dev5 aborted on the Vulkan worker when
+// vkQueueSubmit returned out-of-memory; ps4-logs/totk-dev6-ingame/MEMORY.md):
+//  upload-oom-skip   [upload-oom-skip-off] (texture_cache.h RefreshContents, vk_texture_cache.cpp
+//                    PS4TryUploadStagingBuffer) a texture upload whose staging buffer can't get GPU memory
+//                    even after gpu-oom-relief is skipped: the image keeps its old contents (layout made
+//                    valid), stays marked CPU-modified and is uploaded at a later use. For 2 s (doubling to
+//                    16 s while it keeps failing) uploads at least as big as the smallest one that failed
+//                    are skipped without trying, so the ~0.4 s relief stall is not paid on every draw.
+//  submit-oom-wait   [submit-oom-wait-off] (renderer_vulkan/vk_scheduler.cpp) vkQueueSubmit returning
+//                    out-of-memory: give back the app heap's free ends, ask the texture guard for an
+//                    emergency run and submit the same command buffers again every 100 ms for up to 3 s
+//                    (the spec leaves them untouched by a failed submit), then fail as before.
+//  dram-decommit     [dram-decommit-off] (common/host_memory.cpp PS4Arena::DecommitFreeRange, called from
+//                    core/hle/kernel/k_page_heap.cpp) whole 2 MiB chunks of emulated DRAM that the guest
+//                    kernel's page heap has freed go back to direct memory (not while the fastmem view maps
+//                    them); the next access commits a fresh zeroed chunk, as on first use.
+//  vma-block-mb      16 MiB by default now (see the 0.8.2 entry above).
+
+// 1.1.0 (agent AS; TotK's outdoor save crashed while loading: ~300 MiB / 3300 GPU allocations in 6 s
+// on a loading screen presenting a frame every 1-4 s, so the per-frame guards barely ran, and the
+// 209 MiB the guard did evict sat in the frame-based destruction ring until the abort;
+// ps4-logs/profile-110b/totkB-totk):
+//  alloc-guard       [alloc-guard-off] (needs mem-guard2) every 16 MiB of GPU allocations (and on any
+//                    allocation of 8 MiB or more) vulkan_memory_allocator.cpp reads the largest free block
+//                    of direct memory NOW (not the 500 ms cached figure). Below the trigger it flags
+//                    pressure; the next draw or compute dispatch (TextureCache::PS4AllocPressurePoint,
+//                    before any view is gathered) evicts old textures (mem-guard2's protection rules) and
+//                    then makes the evictions real at once: waits for the GPU (Finish), destroys what the
+//                    destruction rings hold, frees idle staging buffers and VMA's spare empty blocks.
+//                    Rate limit by MiB, not frames: the next run needs another 32 MiB allocated (doubling
+//                    to 256 MiB while runs find nothing), or the largest free block 32 MiB lower; in an
+//                    emergency (< 64 MiB) a quarter of that. Line "memory: 1.1.0 alloc-guard: ...".
+//  alloc-rate-scale  [alloc-rate-scale-off] the trigger is 192 MiB (dram-guard's), 384 MiB while the last
+//                    2-4 s allocated 64 MiB or more (a load burst gives the guard time to act).
+//  oom-drain         [oom-drain-off] last resort before an out-of-memory throw (after gpu-oom-relief's 2
+//                    retries, GPU thread only): wait for the GPU, destroy the destruction rings, free idle
+//                    staging buffers (those handed out but not yet used are kept), spare VMA blocks and the
+//                    app heap's free ends, retry; then retry every 100 ms for up to 1.5 s. This covers the
+//                    buffer cache's buffers too (they have no other stand-in). Line "gpumem: 1.1.0 oom-drain".
 
 #include <algorithm>
 #include <atomic>
@@ -112,6 +178,8 @@ extern "C" __attribute__((weak)) void ps4_heap_usage(unsigned long long* main_us
                                                      unsigned long long* overflow_size); // externals/ps4sup
 extern "C" __attribute__((weak)) unsigned ps4_heap_short_count(); // externals/ps4sup/dps4/ps4_runtime.cpp (0.8.2)
 extern "C" __attribute__((weak)) unsigned long long ps4_heap_trim(int urgent); // ps4_runtime.cpp (0.8.2 heap-trim)
+extern "C" __attribute__((weak)) unsigned long long ps4_dram_commit_failures(); // common/host_memory.cpp (1.1.0)
+extern "C" __attribute__((weak)) unsigned long long ps4_direct_memory_free_now(); // externals/ps4sup/stub.cpp (1.1.0)
 #endif
 
 namespace VideoCommon::PS4Mem {
@@ -239,6 +307,17 @@ inline uint64_t DirectMemoryFree() {
     return ~uint64_t{0};
 }
 
+/// 1.1.0 alloc-guard: the largest free block read now (one kernel call; also refreshes the cached
+/// value DirectMemoryFree returns). ~0 when unknown.
+inline uint64_t DirectMemoryFreeNow() {
+#ifdef __OPENORBIS__
+    if (ps4_direct_memory_free_now) {
+        return ps4_direct_memory_free_now();
+    }
+#endif
+    return DirectMemoryFree();
+}
+
 /// 0.4.0: free direct memory in total, not only the largest block (common/host_memory.cpp walks
 /// the free blocks of 2 MiB or more). For the memory report and the guard, not for hot paths.
 struct DirectMemoryFreeInfo {
@@ -344,7 +423,27 @@ struct Flags {
     bool vma_trim_always = false;
     // 0.8.2 gpu-oom-relief (see the top of this file)
     bool oom_relief = false;
+    // 1.1.0 dram-guard (see the top of this file)
+    bool dram_guard = false;
+    // 1.1.0 tex-oom-skip (see the top of this file)
+    bool tex_oom_skip = false;
+    // 1.1.0 upload-oom-skip, submit-oom-wait (see the top of this file)
+    bool upload_oom_skip = false;
+    bool submit_oom_wait = false;
+    // 1.1.0 alloc-guard, alloc-rate-scale, oom-drain (see the top of this file)
+    bool alloc_guard = false;
+    bool alloc_rate_scale = false;
+    bool oom_drain = false;
+    // 1.1.0 staging-split, staging-burst (texture_cache/ps4_staging_split.h, vk_staging_buffer_pool.cpp)
+    bool staging_split = false;
+    bool staging_burst = false;
 };
+
+/// 1.1.0 dram-guard: below this largest free block of direct memory the guard works in DRAM-pressure
+/// mode. TotK's movie took it from 234 to 1 MiB in ~35 s (~6 MiB/s of DRAM growth): 192 MiB gives the
+/// guard ~30 s, enough for a few runs whose deletions are delayed by the frame ring. Gameplay that
+/// sits above it (TotK cave ~435, Dread ~837, Odyssey ~1634) never enters this mode.
+inline constexpr uint64_t kDramGuardTrigger = 192ull << 20;
 
 /// 0.4.0 mem-guard2 state. Everything here is used on the GPU thread only (the texture cache's).
 struct Guard2State {
@@ -406,6 +505,101 @@ struct Guard2State {
     }
 };
 inline Guard2State guard2;
+
+/// 1.1.0 tex-oom-skip state (see the top of this file). GPU thread only (the texture cache's).
+struct TexOomSkipState {
+    bool scope = false;   ///< CreateImageView (a sampled texture, TIC) is finding/creating the image
+    bool skipped = false; ///< the last JoinImages inside the scope skipped its image
+    /// Recent failures by GPU address: no new try before retry_ms (backoff 2 s doubling to 32 s).
+    struct Entry {
+        uint64_t gpu_addr;
+        uint32_t format;
+        uint64_t retry_ms;
+        uint64_t backoff_ms;
+    };
+    Entry recent[8]{};
+    unsigned next = 0;
+    uint64_t failures = 0, skips = 0;
+    int lines = 0;
+
+    Entry* Find(uint64_t gpu_addr, uint32_t format) {
+        for (Entry& e : recent) {
+            if (e.gpu_addr == gpu_addr && e.format == format && e.retry_ms != 0) {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+    /// A failed allocation for (gpu_addr, format) at now: the next try waits 2 s, then 4, 8, 16, 32.
+    void NoteFailure(uint64_t gpu_addr, uint32_t format, uint64_t now) {
+        Entry* e = Find(gpu_addr, format);
+        if (!e) {
+            e = &recent[next++ & 7];
+            *e = Entry{gpu_addr, format, 0, 0};
+        }
+        e->backoff_ms = e->backoff_ms == 0 ? 2000 : (std::min<uint64_t>)(e->backoff_ms * 2, 32000);
+        e->retry_ms = now + e->backoff_ms;
+        failures += 1;
+    }
+    /// True while (gpu_addr, format) is waiting out its backoff.
+    bool Waiting(uint64_t gpu_addr, uint32_t format, uint64_t now) {
+        const Entry* e = Find(gpu_addr, format);
+        return e && now < e->retry_ms;
+    }
+    void NoteSuccess(uint64_t gpu_addr, uint32_t format) {
+        if (Entry* e = Find(gpu_addr, format)) {
+            *e = Entry{};
+        }
+    }
+};
+inline TexOomSkipState tex_oom_skip;
+
+/// 1.1.0 upload-oom-skip state (see the top of this file). GPU thread only (the texture cache's).
+struct UploadOomSkipState {
+    uint64_t until_ms = 0;    ///< no new try of a big upload before this (NowMs)
+    uint64_t backoff_ms = 0;  ///< 2 s, doubling to 16 s while tries keep failing; 0 after a success
+    uint64_t min_failed = 0;  ///< smallest upload that failed in this backoff: bigger ones wait too
+    uint64_t failures = 0, skips = 0;
+    int lines = 0;
+
+    /// True: skip an upload of `bytes` now without trying (a recent one of this size failed).
+    bool Waiting(uint64_t bytes, uint64_t now) const {
+        return min_failed != 0 && now < until_ms && bytes >= min_failed;
+    }
+    void NoteFailure(uint64_t bytes, uint64_t now) {
+        backoff_ms = backoff_ms == 0 ? 2000 : (std::min<uint64_t>)(backoff_ms * 2, 16000);
+        until_ms = now + backoff_ms;
+        min_failed = min_failed == 0 ? bytes : (std::min)(min_failed, bytes);
+        failures += 1;
+    }
+    void NoteSuccess(uint64_t bytes) {
+        if (min_failed != 0 && bytes >= min_failed) {
+            backoff_ms = 0;
+            min_failed = 0;
+            until_ms = 0;
+        }
+    }
+};
+inline UploadOomSkipState upload_oom_skip;
+
+/// 1.1.0 staging-split / staging-burst counters (agent BH). Written on the GPU thread, read by the
+/// 5 s memory report (texture_cache.h), which prints what changed since its last line.
+struct StagingSplitStats {
+    std::atomic<uint64_t> image_uploads{}, image_downloads{}, buffer_uploads{}, buffer_downloads{};
+    std::atomic<uint64_t> chunks{};      ///< staging requests the splits made
+    std::atomic<uint64_t> split_bytes{}; ///< bytes moved through split requests
+    std::atomic<uint64_t> oversize{};    ///< pieces still over 8 MiB (one block row / slab alone)
+    std::atomic<uint64_t> fallback{};    ///< > 8 MiB requests the split could not cut (whole buffer)
+    std::atomic<uint64_t> largest_request{}; ///< biggest staging request since the last report
+    std::atomic<uint64_t> created[4]{};  ///< staging buffers created by kind (0 device local, 1 upload, 2 download)
+    std::atomic<uint64_t> burst_served{}, burst_bytes{}, burst_created{}, burst_live{}, burst_full{};
+    void NoteRequest(uint64_t bytes) {
+        uint64_t prev = largest_request.load(std::memory_order_relaxed);
+        while (bytes > prev && !largest_request.compare_exchange_weak(prev, bytes, std::memory_order_relaxed)) {
+        }
+    }
+};
+inline StagingSplitStats staging_split;
 
 inline uint64_t NowMs() {
     return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -469,6 +663,45 @@ inline const Flags& GetFlags() {
         Trace("memory: 0.8.2 gpu-oom-relief %s (default; off: gpu-oom-relief-off; a failed GPU allocation frees "
               "staging buffers, empty VMA blocks and idle app-heap memory, then retries twice before giving up)",
               f.oom_relief ? "on" : "off");
+        f.dram_guard = f.guard2 && !Flag("dram-guard-off"); // 1.1.0: default on (part of mem-guard2)
+        Trace("memory: 1.1.0 dram-guard %s (default; off: dram-guard-off; largest free block under %llu MiB or a "
+              "failed DRAM commit: evict by the largest free block alone, dedicated images first, then free empty "
+              "VMA blocks)",
+              f.dram_guard ? "on" : "off", (unsigned long long)(kDramGuardTrigger >> 20));
+#ifdef __OPENORBIS__
+        f.tex_oom_skip = !Flag("tex-oom-skip-off"); // 1.1.0: default on
+#endif
+        Trace("memory: 1.1.0 tex-oom-skip %s (default; off: tex-oom-skip-off; a sampled texture that can't get GPU "
+              "memory after gpu-oom-relief is skipped (drawn black, retried later) instead of aborting)",
+              f.tex_oom_skip ? "on" : "off");
+#ifdef __OPENORBIS__
+        f.upload_oom_skip = !Flag("upload-oom-skip-off"); // 1.1.0: default on
+        f.submit_oom_wait = !Flag("submit-oom-wait-off"); // 1.1.0: default on
+#endif
+        Trace("memory: 1.1.0 upload-oom-skip %s (default; off: upload-oom-skip-off; a texture upload whose staging "
+              "buffer can't get GPU memory is skipped and done later), submit-oom-wait %s (default; off: "
+              "submit-oom-wait-off; vkQueueSubmit out of memory retries for up to 3 s)",
+              f.upload_oom_skip ? "on" : "off", f.submit_oom_wait ? "on" : "off");
+#ifdef __OPENORBIS__
+        f.alloc_guard = f.guard2 && !Flag("alloc-guard-off");          // 1.1.0: default on
+        f.alloc_rate_scale = f.alloc_guard && !Flag("alloc-rate-scale-off"); // 1.1.0: default on
+        f.oom_drain = !Flag("oom-drain-off");                          // 1.1.0: default on
+#endif
+        Trace("memory: 1.1.0 alloc-guard %s (default with mem-guard2; off: alloc-guard-off; every 16 MiB of GPU "
+              "allocations checks the largest free block now and evicts at the next draw, then waits for the GPU "
+              "and frees at once), alloc-rate-scale %s (off: alloc-rate-scale-off; trigger 192 MiB, 384 MiB after "
+              "64 MiB in 2-4 s), oom-drain %s (off: oom-drain-off; before an out-of-memory abort: wait for the GPU, "
+              "free what is pending, retry for up to 1.5 s)",
+              f.alloc_guard ? "on" : "off", f.alloc_rate_scale ? "on" : "off", f.oom_drain ? "on" : "off");
+#ifdef __OPENORBIS__
+        f.staging_split = !Flag("staging-split-off"); // 1.1.0: default on
+        f.staging_burst = !Flag("staging-burst-off"); // 1.1.0: default on
+#endif
+        Trace("memory: 1.1.0 staging-split %s (default; off: staging-split-off; texture and buffer uploads/downloads "
+              "over 8 MiB use staging chunks of at most 8 MiB, no dedicated contiguous allocation), staging-burst %s "
+              "(default; off: staging-burst-off; while the stream buffer is busy, small uploads share pooled 8 MiB "
+              "buffers instead of one new buffer each)",
+              f.staging_split ? "on" : "off", f.staging_burst ? "on" : "off");
         Trace("memory: 0.4.0 mem-guard2 %s (default; off: no-mem-guard2; trigger %llu MiB available = largest free block + VMA slack, target %llu "
               "MiB, textures used in the last %llu frames / %llu ms kept; replaces mem-guard and the GC's free-memory "
               "test when on)",
@@ -506,6 +739,25 @@ inline bool OomEmergency(uint64_t now) {
 #endif
 }
 
+/// 1.1.0 dram-guard: true for 5 s after a DRAM chunk commit failed (common/host_memory.cpp counts
+/// them; a thread may be waiting in dram-commit-wait right now). GPU thread only (PS4Guard2).
+inline bool DramCommitFailing(uint64_t now) {
+#ifdef __OPENORBIS__
+    static uint64_t seen = 0, until = 0;
+    if (ps4_dram_commit_failures) {
+        const uint64_t failures = ps4_dram_commit_failures();
+        if (failures != seen) {
+            seen = failures;
+            until = now + 5000;
+        }
+    }
+    return now < until;
+#else
+    (void)now;
+    return false;
+#endif
+}
+
 /// 0.8.2 heap-trim, periodic part (ps4_runtime.cpp ps4_heap_trim(0), which also rate-limits:
 /// >= 5 s apart, not within 30 s of heap growth). GPU thread, from MaybeTrimVma.
 inline void MaybeTrimHeap(uint64_t now) {
@@ -520,6 +772,178 @@ inline void MaybeTrimHeap(uint64_t now) {
     }
 #else
     (void)now;
+#endif
+}
+
+/// 1.1.0 alloc-guard / oom-drain (see the top of this file).
+inline constexpr uint64_t kAllocGuardTrigger = 192ull << 20;     ///< largest free block below this: pressure
+inline constexpr uint64_t kAllocGuardTriggerFast = 384ull << 20; ///< ... while allocating fast (alloc-rate-scale)
+inline constexpr uint64_t kAllocFastBytes = 64ull << 20;         ///< "fast": this much in the last 2-4 s
+inline constexpr uint64_t kAllocCheckStep = 16ull << 20;         ///< a fresh direct-memory check every this much
+inline constexpr uint64_t kAllocRunStep = 32ull << 20;           ///< MiB rate limit between runs (doubles to 256)
+
+/// Allocation kinds for NoteGpuAlloc (and the "allocated since the last line" counts).
+enum AllocKind : int { kAllocImage = 0, kAllocBufferDevice = 1, kAllocBufferUpload = 2, kAllocBufferOther = 3,
+                       kAllocCommit = 4, kAllocKinds = 5 };
+
+struct AllocPressure {
+    std::atomic<uint64_t> since_check{0};        ///< bytes allocated since the last direct-memory check
+    std::atomic<uint64_t> since_run{0};          ///< bytes allocated since the last guard run
+    std::atomic<uint64_t> run_step{kAllocRunStep}; ///< bytes needed before the next run (MiB rate limit)
+    std::atomic<uint64_t> last_run_largest{0};   ///< largest free block after the last run (0 = no run yet)
+    std::atomic<uint64_t> window_start{0}, window_bytes{0}, prev_window_bytes{0}; ///< 2 s windows (rate)
+    std::atomic<int> pending{0};                 ///< 1 pressure, 2 emergency: the next draw/dispatch runs the guard
+    std::atomic<uint64_t> pending_largest{0};
+    std::atomic<uint64_t> checks{0}, triggers{0};
+    std::atomic<uint64_t> kind_count[kAllocKinds]{}, kind_bytes[kAllocKinds]{}; ///< since the last alloc-guard line
+    std::atomic<uint64_t> total_count[kAllocKinds]{}, total_bytes[kAllocKinds]{}; ///< since boot (5 s report deltas)
+};
+inline AllocPressure alloc_pressure;
+
+/// Bytes allocated in the last 2-4 s (two 2 s windows; races only blur the figure).
+inline uint64_t RecentAllocBytes(uint64_t now) {
+    auto& a = alloc_pressure;
+    uint64_t start = a.window_start.load(std::memory_order_relaxed);
+    if (start == 0) {
+        a.window_start.compare_exchange_strong(start, now, std::memory_order_relaxed);
+    } else if (now - start >= 2000 && a.window_start.compare_exchange_strong(start, now, std::memory_order_relaxed)) {
+        const uint64_t current = a.window_bytes.exchange(0, std::memory_order_relaxed);
+        a.prev_window_bytes.store(now - start < 4000 ? current : 0, std::memory_order_relaxed);
+    }
+    return a.window_bytes.load(std::memory_order_relaxed) + a.prev_window_bytes.load(std::memory_order_relaxed);
+}
+
+/// The largest-free-block trigger now: 192 MiB, 384 MiB after a fast burst (alloc-rate-scale).
+inline uint64_t AllocGuardTrigger(uint64_t now) {
+    if (GetFlags().alloc_rate_scale && RecentAllocBytes(now) >= kAllocFastBytes) {
+        return kAllocGuardTriggerFast;
+    }
+    return kAllocGuardTrigger;
+}
+
+/// 1.1.0 alloc-guard: called by vulkan_memory_allocator.cpp after every successful VMA allocation (any
+/// thread; nothing here touches VMA or the caches). Only flags pressure; the guard itself runs at the
+/// next draw or dispatch (TextureCache::PS4AllocPressurePoint), where evicting is safe.
+inline void NoteGpuAlloc(int kind, uint64_t bytes) {
+#ifdef __OPENORBIS__
+    if (!GetFlags().alloc_guard) {
+        return;
+    }
+    auto& a = alloc_pressure;
+    a.kind_count[kind].fetch_add(1, std::memory_order_relaxed);
+    a.kind_bytes[kind].fetch_add(bytes, std::memory_order_relaxed);
+    a.total_count[kind].fetch_add(1, std::memory_order_relaxed);
+    a.total_bytes[kind].fetch_add(bytes, std::memory_order_relaxed);
+    a.window_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    const uint64_t since_run = a.since_run.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    const uint64_t since = a.since_check.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+    if (since < kAllocCheckStep && bytes < (8ull << 20)) {
+        return;
+    }
+    a.since_check.store(0, std::memory_order_relaxed);
+    const uint64_t now = NowMs();
+    const uint64_t largest = DirectMemoryFreeNow();
+    a.checks.fetch_add(1, std::memory_order_relaxed);
+    if (largest >= AllocGuardTrigger(now)) {
+        return;
+    }
+    const bool emergency = largest < (64ull << 20);
+    const uint64_t last = a.last_run_largest.load(std::memory_order_relaxed);
+    // Emergency: a quarter of the step (8 MiB, up to 64 MiB while runs give nothing back).
+    const uint64_t step = a.run_step.load(std::memory_order_relaxed) / (emergency ? 4 : 1);
+    if (last != 0 && since_run < step && largest + (32ull << 20) > last) {
+        return; // MiB rate limit: not enough allocated since the last run and memory didn't fall further
+    }
+    a.pending_largest.store(largest, std::memory_order_relaxed);
+    int expected = a.pending.load(std::memory_order_relaxed);
+    const int level = emergency ? 2 : 1;
+    while (expected < level && !a.pending.compare_exchange_weak(expected, level, std::memory_order_relaxed)) {
+    }
+    a.triggers.fetch_add(1, std::memory_order_relaxed);
+#else
+    (void)kind;
+    (void)bytes;
+#endif
+}
+
+/// 1.1.0 alloc-guard / oom-drain: installed by the texture cache (GPU thread): wait for the GPU, then
+/// destroy everything its destruction rings hold and free idle staging buffers and spare VMA blocks.
+inline void (*drain_fn)(void* ctx) = nullptr;
+inline void* drain_ctx = nullptr;
+/// Installed by the Vulkan staging buffer pool: the scheduler's current tick, and after a Finish the
+/// re-stamp of the staging buffers / stream buffer regions handed out in the context that Finish
+/// submitted (tick >= old_tick) to the new context, where their copies will still be recorded.
+inline uint64_t (*scheduler_tick)(void* pool) = nullptr;
+inline void (*staging_restamp)(void* pool, uint64_t old_tick) = nullptr;
+
+#ifdef __OPENORBIS__
+/// 1.1.0 alloc-guard / oom-drain: set while a drain (TextureCache::PS4DrainDeferred) runs on this
+/// thread: its Finish may allocate, fail and come back here, and must not start a nested drain.
+inline thread_local bool oom_drain_busy = false;
+struct DrainBusyScope {
+    DrainBusyScope() {
+        oom_drain_busy = true;
+    }
+    ~DrainBusyScope() {
+        oom_drain_busy = false;
+    }
+    DrainBusyScope(const DrainBusyScope&) = delete;
+    DrainBusyScope& operator=(const DrainBusyScope&) = delete;
+};
+#endif
+
+/// 1.1.0 oom-drain: last resort in vulkan_memory_allocator.cpp after gpu-oom-relief gave up. `retry`
+/// tries the allocation again and returns true on success. GPU thread only (the rings, VMA and the
+/// staging pool are the GPU thread's); false (throw as before) when off, elsewhere or re-entered.
+template <typename Retry>
+inline bool OomDrainAndRetry(const char* what, uint64_t bytes, Retry&& retry) {
+#ifdef __OPENORBIS__
+    if (!GetFlags().oom_drain || !drain_fn || !drain_ctx) {
+        return false;
+    }
+    if (gpu_thread_id.load(std::memory_order_relaxed) != std::this_thread::get_id()) {
+        return false;
+    }
+    if (oom_drain_busy) {
+        return false; // an allocation inside a drain's own Finish: no nested drain, throw as before
+    }
+    oom_emergency_until.store(NowMs() + 5000, std::memory_order_relaxed);
+    alloc_pressure.pending.store(2, std::memory_order_relaxed); // the next draw evicts as in an emergency
+    const DirectMemoryFreeInfo before = DirectMemoryFreeWalk();
+    const uint64_t start = NowMs();
+    drain_fn(drain_ctx);
+    if (ps4_heap_trim) {
+        ps4_heap_trim(1);
+    }
+    bool ok = retry();
+    const DirectMemoryFreeInfo after = DirectMemoryFreeWalk();
+    int tries = 1;
+    while (!ok && NowMs() - start < 1500) {
+        // Nothing more to free on this thread: give other threads (DRAM decommit, async decodes,
+        // the app heap) 100 ms, then try again.
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (ps4_heap_trim) {
+            ps4_heap_trim(1);
+        }
+        ok = retry();
+        ++tries;
+    }
+    static int lines = 0;
+    if (lines < 32) {
+        ++lines;
+        Trace("gpumem: 1.1.0 oom-drain: %s of %llu KiB %s after %d tries in %llu ms; drain: direct memory free %llu -> "
+              "%llu MiB (largest %llu -> %llu)",
+              what, (unsigned long long)(bytes >> 10), ok ? "succeeded" : "STILL FAILED", tries,
+              (unsigned long long)(NowMs() - start), (unsigned long long)(before.total >> 20),
+              (unsigned long long)(after.total >> 20), (unsigned long long)(before.largest >> 20),
+              (unsigned long long)(after.largest >> 20));
+    }
+    return ok;
+#else
+    (void)what;
+    (void)bytes;
+    (void)retry;
+    return false;
 #endif
 }
 

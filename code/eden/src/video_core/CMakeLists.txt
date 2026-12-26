@@ -129,6 +129,8 @@ add_library(video_core STATIC
     renderer_vulkan/present/layer.cpp
     renderer_vulkan/present/layer.h
     renderer_vulkan/present/present_push_constants.h
+    renderer_vulkan/present/ps4_frame_gen_flow.cpp
+    renderer_vulkan/present/ps4_frame_gen_flow.h
     renderer_vulkan/present/smaa.cpp
     renderer_vulkan/present/smaa.h
     renderer_vulkan/present/sgsr.cpp

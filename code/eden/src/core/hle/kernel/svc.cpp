@@ -2600,6 +2600,15 @@ std::string SvcTimeReport(int top) {
     return out;
 }
 
+// 1.1.0 (agent AG): running totals for the profiler's frametime.log (externals/ps4sup/sampler.cpp):
+// all supervisor calls, and the IPC ones (SendSyncRequest*: HLE service requests; counted only with
+// stall-diag, the default).
+extern "C" void ps4_svc_counts(unsigned long long* all, unsigned long long* ipc) {
+    *all = g_svc_count.load(std::memory_order_relaxed);
+    *ipc = g_svc_calls[0x20].load(std::memory_order_relaxed) + g_svc_calls[0x21].load(std::memory_order_relaxed) +
+           g_svc_calls[0x22].load(std::memory_order_relaxed);
+}
+
 void Call(Core::System& system, u32 imm) {
     g_svc_count.fetch_add(1, std::memory_order_relaxed); // guest activity (yuzu_cmd: a stalled boot)
     const bool stall_diag = StallDiag();

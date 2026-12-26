@@ -15,14 +15,19 @@
 // sampling starts with ps4_sampler_start() (the start menu's Profiler option).
 
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <sys/select.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -46,6 +51,24 @@ extern "C" int32_t scePadGetHandle(int32_t user, int32_t type, int32_t index);
 extern "C" int32_t scePadReadState(int32_t handle, void* data);
 extern "C" void ps4_menu_after_crash();
 extern "C" int32_t sceKernelAvailableFlexibleMemorySize(size_t* size);
+// 1.1.0 (agent AG) frame profile (logs/frametime.log, see FrameProfile below). All weak: a missing
+// piece leaves its field out (or -1) instead of breaking the link.
+// sceKernelGetCurrentCpu is a libkernel export the OpenOrbis link stubs may lack: looked up at run
+// time (as Mesa's winsys does for such exports), null if not found.
+extern "C" int sceKernelGetModuleList(int* handles, size_t num, size_t* actual);
+extern "C" int sceKernelDlsym(int handle, const char* symbol, void** address);
+using GetCurrentCpuFn = int32_t (*)();
+static GetCurrentCpuFn g_get_current_cpu = nullptr; // (set by the sampler thread before its first signal)
+extern "C" __attribute__((weak)) void ac_ps4_get_gpu_busy(uint64_t* busy_ticks, uint64_t* span_ticks); // Mesa winsys
+extern "C" __attribute__((weak)) unsigned long long ps4_gpu_wait_us();                                 // vk_swapchain.cpp
+extern "C" __attribute__((weak)) void ps4_profile_jit_counters(unsigned long long* out, int n);         // stub.cpp
+extern "C" __attribute__((weak)) void ps4_svc_counts(unsigned long long* all, unsigned long long* ipc); // kernel/svc.cpp
+extern "C" __attribute__((weak)) const char* ps4_running_version();                                     // ps4_dev.cpp
+extern "C" __attribute__((weak)) const char* ps4_menu_game_path();                                      // ps4_menu.cpp
+extern "C" int scePthreadGetaffinity(void* thread, unsigned long long* mask);
+extern "C" int sceKernelUsleep(unsigned int microseconds);
+extern "C" int usleep(unsigned microseconds); // (musl hides it without _GNU_SOURCE / _BSD_SOURCE)
+extern "C" int sceKernelWaitEqueue(void* queue, void* events, int count, int* out, void* timeout);
 
 namespace {
 
@@ -95,8 +118,20 @@ std::atomic<unsigned> g_jit_lr_offset{0};
 std::atomic<bool> g_guest_on{false};
 pthread_mutex_t g_guest_mutex = PTHREAD_MUTEX_INITIALIZER; // registration and the resolver
 
+// 1.1.0 (agent AG): the kinds of samples of the frame profile (see sysCat below).
+enum FrameCat { kCatJit, kCatDisp, kCatEden, kCatLock, kCatWait, kCatGpuWait, kCatSys, kCatCount };
+constexpr const char* kCatNames[kCatCount] = {"jit", "disp", "eden", "lock", "wait", "gpuwait", "sys"};
+constexpr int kMaxCpus = 8;
+
 struct ThreadSamples {
     std::atomic<pthread_t> thread{};
+    // 1.1.0 (agent AI): threads that exit (Host1x) unregister (ps4_sampler_unregister_thread).
+    // kSlotLive -> kSlotDying (unregister started; the thread still runs) -> kSlotDead (it is gone
+    // or about to be: never signalled, never matched) -> kSlotClaimed -> kSlotLive (a new thread of
+    // the same name reuses it). `signallers` counts senders between their state check and their
+    // pthread_kill: unregister waits for it to reach 0, so no signal goes to an exited thread.
+    std::atomic<int> state{0};
+    std::atomic<int> signallers{0};
     char name[32]{};
     uint64_t samples[kMaxSamples];
     std::atomic<int> count{0};
@@ -119,11 +154,43 @@ struct ThreadSamples {
     // 0.5.0: per sample (same index as samples[]): guest PC and guest LR of JIT samples, 0 otherwise.
     // Game cores only, allocated by the sampler thread once dynarmic registered a code cache.
     std::atomic<uint64_t*> guest{nullptr};
+    // 1.1.0 (agent AG): running totals for frametime.log - samples per FrameCat, and for samples in
+    // the app's own code (jit, disp, eden: the thread was running) the PS4 core it ran on. Only the
+    // thread's own handler writes them (plain load + store, no locked add); the sampler thread keeps
+    // the values it read last (the *_seen fields, its own).
+    std::atomic<uint32_t> cat[kCatCount];
+    std::atomic<uint32_t> on_cpu[kMaxCpus];
+    uint32_t cat_seen[kCatCount] = {}, on_cpu_seen[kMaxCpus] = {}, place_seen[kMaxCpus] = {};
+    uint32_t place_samples_seen = 0;
+    uint64_t cpu_seen = 0;
 };
 constexpr clockid_t kThreadCpuClock = clockid_t(14); // FreeBSD CLOCK_THREAD_CPUTIME_ID
 
 ThreadSamples g_threads[kMaxThreads];
 std::atomic<int> g_thread_count{0};
+
+enum : int { kSlotEmpty = 0, kSlotLive = 1, kSlotDying = 2, kSlotDead = 3, kSlotClaimed = 4 };
+
+// 1.1.0: the slot belongs to the calling thread `self` (live, or dying: unregister still running).
+inline bool slotIsSelf(const ThreadSamples& t, pthread_t self) {
+    const int st = t.state.load(std::memory_order_acquire);
+    return (st == kSlotLive || st == kSlotDying) && t.thread.load(std::memory_order_relaxed) == self;
+}
+
+// 1.1.0: pthread_kill a registered thread only while its slot is live. The increment and the state
+// load (seq_cst) pair with unregister's state store and signallers load (seq_cst): either the sender
+// sees the slot dying and sends nothing, or unregister sees the sender and waits for it.
+bool signalSlot(int i, int sig) {
+    ThreadSamples& t = g_threads[i];
+    t.signallers.fetch_add(1, std::memory_order_seq_cst);
+    bool sent = false;
+    if (t.state.load(std::memory_order_seq_cst) == kSlotLive) {
+        pthread_kill(t.thread.load(std::memory_order_relaxed), sig);
+        sent = true;
+    }
+    t.signallers.fetch_sub(1, std::memory_order_seq_cst);
+    return sent;
+}
 std::atomic<bool> g_on{false};
 
 // 0.1.9-dev3: callers of system-library samples are verified. The old rule (the first stack word
@@ -136,7 +203,7 @@ std::atomic<bool> g_on{false};
 constexpr int kCallerScanWords = 192;
 uintptr_t g_text_end = 0;
 
-bool isPltReturn(uint64_t r, uintptr_t text) {
+bool isPltReturn(uint64_t r, uintptr_t text, uint64_t* plt = nullptr) {
     if (r < text + 5 || r > g_text_end)
         return false;
     const auto* p = reinterpret_cast<const uint8_t*>(r);
@@ -145,10 +212,65 @@ bool isPltReturn(uint64_t r, uintptr_t text) {
     int32_t rel;
     memcpy(&rel, p - 4, sizeof(rel));
     const uint64_t target = r + uint64_t(int64_t(rel));
-    if (target < text || target + 2 > g_text_end)
+    if (target < text || target + 6 > g_text_end)
         return false;
     const auto* t = reinterpret_cast<const uint8_t*>(target);
+    if (plt)
+        *plt = target;
     return t[0] == 0xFF && t[1] == 0x25;
+}
+
+// --- 1.1.0 (agent AG) frame profile: what each sample was, counted per thread -------------------
+// The handler sorts every sample into one of these; the sampler thread turns the counts into the
+// once-a-second lines of logs/frametime.log (FrameProfile below).
+//   jit      recompiled guest code (dynarmic's code caches, outside their preludes)
+//   disp     a code cache's prelude: dynarmic's dispatcher (run code, block lookup return, exits)
+//            and its memory/terminal thunks
+//   eden     the app's own code (dynarmic's C++, HLE services, kernel emulation, GPU emulation...)
+//   lock     in pthread_mutex_lock / rwlock (waiting for a lock, or taking it)
+//   wait     in a condition variable, semaphore, barrier, sleep, yield, poll/select (thread sync)
+//   gpuwait  in sceKernelWaitEqueue (Mesa's PS4 winsys waits for the GPU's end-of-pipe events there)
+//   sys      any other system library time (other syscalls, signal delivery, libc)
+
+// The preludes of dynarmic's code caches (BlockOfCode::PreludeComplete: [buffer start, first block)).
+struct PreludeRange {
+    std::atomic<uintptr_t> begin{0}, end{0};
+};
+PreludeRange g_preludes[16];
+
+// System-library functions by kind (filled by the sampler thread before the first signal): the
+// address a sample's verified PLT call goes to - the PLT stub, or the address in its GOT slot -
+// against what the program itself sees as the function's address.
+struct WaitFn {
+    uintptr_t address;
+    FrameCat cat;
+};
+WaitFn g_wait_fns[32];
+int g_wait_fn_count = 0;
+
+FrameCat sysCat(uint64_t plt) {
+    if (plt == 0 || g_wait_fn_count == 0)
+        return kCatSys;
+    int32_t disp;
+    memcpy(&disp, reinterpret_cast<const uint8_t*>(plt) + 2, sizeof(disp));
+    const uint64_t slot = plt + 6 + uint64_t(int64_t(disp));
+    uint64_t got = 0;
+    // The GOT is in the eboot's data, inside the readable mappings from __text_start (g_text_end).
+    if (slot >= reinterpret_cast<uintptr_t>(__text_start) && slot + 8 <= g_text_end && (slot & 7) == 0)
+        got = *reinterpret_cast<const uint64_t*>(slot);
+    for (int i = 0; i < g_wait_fn_count; i++)
+        if (g_wait_fns[i].address == plt || (got != 0 && g_wait_fns[i].address == got))
+            return g_wait_fns[i].cat;
+    return kCatSys;
+}
+
+bool inPrelude(uint64_t rip) {
+    for (const PreludeRange& p : g_preludes) {
+        const uintptr_t b = p.begin.load(std::memory_order_acquire);
+        if (b != 0 && rip >= b && rip < p.end.load(std::memory_order_relaxed))
+            return true;
+    }
+    return false;
 }
 
 // Is r a return address in the eboot, i.e. right after a call instruction?
@@ -272,13 +394,47 @@ void profHandler(int, siginfo_t*, void* context) {
     const int threads = g_thread_count.load(std::memory_order_acquire);
     for (int i = 0; i < threads; i++) {
         ThreadSamples& t = g_threads[i];
-        if (t.thread.load(std::memory_order_relaxed) != self)
+        if (!slotIsSelf(t, self))
             continue;
         timespec cpu;
         if (clock_gettime(kThreadCpuClock, &cpu) == 0)
             t.cpu_ns.store(uint64_t(cpu.tv_sec) * 1000000000ull + uint64_t(cpu.tv_nsec), std::memory_order_relaxed);
         const auto* regs = reinterpret_cast<const uint64_t*>(static_cast<char*>(context) + kMcontextOffset);
         const int n = t.count.load(std::memory_order_relaxed);
+        // 1.1.0: the sample's FrameCat (sys samples: decided by the PLT call found below).
+        FrameCat cat = kCatSys;
+        {
+            const uint64_t rip = regs[kRipIndex];
+            const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
+            if (rip >= kSystemLibs && rip < 2 * kSystemLibs)
+                cat = kCatSys;
+            else if (rip >= text && rip < text + kTextWindow)
+                cat = kCatEden;
+            else
+                cat = inPrelude(rip) ? kCatDisp : kCatJit;
+            if (cat != kCatSys && g_get_current_cpu) {
+                const int32_t cpu = g_get_current_cpu();
+                if (cpu >= 0 && cpu < kMaxCpus)
+                    t.on_cpu[cpu].store(t.on_cpu[cpu].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            }
+        }
+        if (n >= kMaxSamples && cat == kCatSys && g_text_end) {
+            // The window is full (no address recorded): still find the kind of system call.
+            const uint64_t rsp = regs[kRipIndex + 3];
+            const uintptr_t limit = t.stack_hint.load(std::memory_order_relaxed);
+            if (rsp != 0 && rsp <= limit && limit - rsp < (16u << 20)) {
+                const auto* stack = reinterpret_cast<const uint64_t*>(rsp);
+                const int words = int(std::min<uint64_t>(kCallerScanWords, (limit - rsp) / 8));
+                const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
+                for (int w = 0; w < words; w++) {
+                    uint64_t plt = 0;
+                    if (isPltReturn(stack[w], text, &plt)) {
+                        cat = sysCat(plt);
+                        break;
+                    }
+                }
+            }
+        }
         if (n < kMaxSamples) {
             uint64_t sample = regs[kRipIndex];
             if (sample >= kSystemLibs && sample < 2 * kSystemLibs) {
@@ -313,12 +469,15 @@ void profHandler(int, siginfo_t*, void* context) {
                 }
                 if (g_text_end) {
                     int found = -1;
-                    for (int w = 0; w < words; w++)
-                        if (isPltReturn(stack[w], text)) {
+                    for (int w = 0; w < words; w++) {
+                        uint64_t plt = 0;
+                        if (isPltReturn(stack[w], text, &plt)) {
                             sample = stack[w] | kCallerTag;
                             found = w;
+                            cat = sysCat(plt);
                             break;
                         }
+                    }
                     if (g_chains_on && words > 0)
                         walkChain(t, regs, stack, found, words, own ? limit : t.map_end);
                 } else {
@@ -341,6 +500,7 @@ void profHandler(int, siginfo_t*, void* context) {
             t.samples[n] = sample;
             t.count.store(n + 1, std::memory_order_release);
         }
+        t.cat[cat].store(t.cat[cat].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         return;
     }
 }
@@ -598,6 +758,361 @@ double now() {
     return double(ts.tv_sec) + double(ts.tv_nsec) / 1e9;
 }
 
+// --- 1.1.0 (agent AG) frame profile: /data/switch-emu/logs/frametime.log ------------------------
+// Written by the sampler thread once a second while the profiler runs (nothing otherwise): game
+// frames and frame times (ps4_profile_frame, from PerfStats::EndGameFrame), where the threads' time
+// went (the FrameCat counts above), CPU use per thread group (each thread's own CPU clock), JIT
+// compile and fastmem fault cost (stub.cpp), supervisor calls (svc.cpp), how busy the PS4's GPU was
+// (Mesa's winsys timestamps) and how long the presenter waited for it. Every 10 s, "place" lines:
+// which PS4 core each busy thread ran on, its priority and affinity, and the load per core.
+// Format: "key=value" words (tools/profile-report.py reads them); see docs/DEVELOPMENT.md.
+constexpr int kFrameRing = 2048;
+std::atomic<uint64_t> g_frame_ns[kFrameRing];
+std::atomic<uint64_t> g_frame_head{0};
+
+uint64_t monoNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+}
+
+enum Group { kGCore, kGGpu, kGVk, kGShader, kGHle, kGProf, kGOther, kGroupCount };
+constexpr const char* kGroupNames[kGroupCount] = {"core", "gputhr", "vk", "shader", "hle", "prof", "other"};
+
+Group groupOf(const char* name) {
+    if (strncmp(name, "CPUCore_", 8) == 0 || strcmp(name, "CPUThread") == 0)
+        return kGCore;
+    if (strcmp(name, "GPU") == 0)
+        return kGGpu;
+    if (strcmp(name, "VulkanWorker") == 0 || strcmp(name, "VulkanPresent") == 0 || strcmp(name, "GPUFencingThread") == 0)
+        return kGVk;
+    if (strncmp(name, "VkPipeline", 10) == 0 || strcmp(name, "TextureDecoder") == 0 || strncmp(name, "Shader", 6) == 0)
+        return kGShader;
+    if (strcmp(name, "sampler") == 0 || strcmp(name, "watchdog") == 0)
+        return kGProf;
+    if (strcmp(name, "main") == 0 || strcmp(name, "HostTiming") == 0 || strncmp(name, "SDL", 3) == 0)
+        return kGOther;
+    return kGHle; // the HLE service threads (nvservices, vi, audio, FS, bsdsocket, ...)
+}
+
+constexpr clockid_t kProcessCpuClock = clockid_t(15); // FreeBSD CLOCK_PROCESS_CPUTIME_ID
+
+struct FrameProfile {
+    int fd = -1;
+    double last = 0, last_place = 0, start = 0;
+    uint64_t frame_read = 0, last_frame_ns = 0;
+    uint64_t sends = 0, sends_seen = 0, place_sends_seen = 0; // signal rounds (each reaches every thread)
+    bool have_prev = false;
+    uint64_t gpu_busy = 0, gpu_span = 0, gpu_span0 = 0;
+    double gpu_wall0 = 0;
+    bool gpu_clock_noted = false;
+    unsigned long long jit[7] = {}, svc = 0, ipc = 0, gpu_wait = 0;
+    uint64_t proc_cpu = 0;
+};
+FrameProfile g_fp;
+
+void fpAdd(char* line, size_t cap, int& at, const char* fmt, ...) __attribute__((format(printf, 4, 5)));
+void fpAdd(char* line, size_t cap, int& at, const char* fmt, ...) {
+    if (at >= int(cap) - 1)
+        return;
+    va_list args;
+    va_start(args, fmt);
+    const int n = vsnprintf(line + at, cap - size_t(at), fmt, args);
+    va_end(args);
+    if (n > 0)
+        at = std::min(at + n, int(cap) - 1);
+}
+
+void frameProfileStart() {
+    FrameProfile& fp = g_fp;
+    fp.fd = open("/data/switch-emu/logs/frametime.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fp.fd < 0)
+        return;
+    char line[512];
+    snprintf(line, sizeof(line), "# Omni-Station frame profile: version %s, game %s\n",
+             ps4_running_version && ps4_running_version()[0] ? ps4_running_version() : "?",
+             ps4_menu_game_path ? ps4_menu_game_path() : "?");
+    writeLine(fp.fd, line);
+    writeLine(fp.fd, "# one 'sec' line a second; <group>_<kind> = share of one PS4 core (summed over the group's threads) "
+                     "the samples put in that kind; <group>_busy = the threads' own CPU clocks; see docs/DEVELOPMENT.md\n");
+    snprintf(line, sizeof(line), "# current-core reading %s, GPU timestamps %s, wait-function table %d entries\n",
+             g_get_current_cpu ? "on" : "unavailable", ac_ps4_get_gpu_busy ? "on" : "unavailable", g_wait_fn_count);
+    writeLine(fp.fd, line);
+    fp.start = fp.last = fp.last_place = now();
+}
+
+void frameProfileTick() {
+    FrameProfile& fp = g_fp;
+    if (fp.fd < 0)
+        return;
+    const double t = now();
+    const double wall = t - fp.last;
+    if (wall < 1.0)
+        return;
+    fp.last = t;
+    const bool first = !fp.have_prev;
+    fp.have_prev = true;
+
+    // Frames: this second's timestamps (the ring holds the last kFrameRing frames).
+    static uint64_t ts[kFrameRing];
+    static double ft[kFrameRing];
+    const uint64_t head = g_frame_head.load(std::memory_order_acquire);
+    if (head - fp.frame_read > uint64_t(kFrameRing))
+        fp.frame_read = head - kFrameRing;
+    int nf = 0;
+    for (; fp.frame_read < head; fp.frame_read++) {
+        const uint64_t v = g_frame_ns[fp.frame_read % kFrameRing].load(std::memory_order_relaxed);
+        if (v != 0)
+            ts[nf++] = v;
+    }
+    std::sort(ts, ts + nf);
+    int nft = 0;
+    uint64_t prev = fp.last_frame_ns;
+    for (int i = 0; i < nf; i++) {
+        if (prev != 0 && ts[i] > prev)
+            ft[nft++] = double(ts[i] - prev) / 1e6;
+        prev = ts[i];
+    }
+    const uint64_t since_last = fp.last_frame_ns ? monoNs() - (nf ? ts[nf - 1] : fp.last_frame_ns) : 0;
+    if (nf)
+        fp.last_frame_ns = ts[nf - 1];
+    double ft_avg = 0, ft_p95 = 0, ft_max = 0;
+    if (nft) {
+        for (int i = 0; i < nft; i++)
+            ft_avg += ft[i];
+        ft_avg /= nft;
+        std::sort(ft, ft + nft);
+        ft_p95 = ft[std::max(0, int(0.95 * nft + 0.999) - 1)];
+        ft_max = ft[nft - 1];
+    }
+
+    // Threads.
+    const uint64_t sends = fp.sends - fp.sends_seen;
+    fp.sends_seen = fp.sends;
+    double busy[kGroupCount] = {}, cat[kGroupCount][kCatCount] = {}, preempt[kGroupCount] = {};
+    double missed_core = 0, registered_busy = 0;
+    int core_threads = 0;
+    char cores[160];
+    int cores_at = 0;
+    cores[0] = 0;
+    const int threads = g_thread_count.load(std::memory_order_acquire);
+    for (int i = 0; i < threads; i++) {
+        ThreadSamples& th = g_threads[i];
+        const uint64_t cpu = th.cpu_ns.load(std::memory_order_relaxed);
+        const double b = th.cpu_seen != 0 && cpu >= th.cpu_seen ? double(cpu - th.cpu_seen) / 1e9 / wall * 100.0 : 0.0;
+        th.cpu_seen = cpu;
+        uint32_t d[kCatCount];
+        uint32_t total = 0;
+        for (int c = 0; c < kCatCount; c++) {
+            const uint32_t v = th.cat[c].load(std::memory_order_relaxed);
+            d[c] = v - th.cat_seen[c];
+            th.cat_seen[c] = v;
+            total += d[c];
+        }
+        if (first || total == 0)
+            continue;
+        const Group g = groupOf(th.name);
+        busy[g] += b;
+        registered_busy += b;
+        const double user = 100.0 * double(d[kCatJit] + d[kCatDisp] + d[kCatEden]) / total;
+        for (int c = 0; c < kCatCount; c++)
+            cat[g][c] += 100.0 * d[c] / total;
+        preempt[g] += std::max(0.0, user - b);
+        if (g == kGCore) {
+            core_threads++;
+            if (sends > total)
+                missed_core += 100.0 * double(sends - total) / double(sends);
+            fpAdd(cores, sizeof(cores), cores_at, "%s%.0f", cores_at ? "/" : "", b);
+        }
+    }
+
+    // Counters from the rest of the app.
+    unsigned long long jit[7] = {};
+    if (ps4_profile_jit_counters)
+        ps4_profile_jit_counters(jit, 7);
+    unsigned long long svc = 0, ipc = 0;
+    if (ps4_svc_counts)
+        ps4_svc_counts(&svc, &ipc);
+    const unsigned long long gpu_wait = ps4_gpu_wait_us ? ps4_gpu_wait_us() : 0;
+    uint64_t gpu_busy = 0, gpu_span = 0;
+    if (ac_ps4_get_gpu_busy)
+        ac_ps4_get_gpu_busy(&gpu_busy, &gpu_span);
+    timespec pc{};
+    const uint64_t proc_cpu = clock_gettime(kProcessCpuClock, &pc) == 0 ? uint64_t(pc.tv_sec) * 1000000000ull + uint64_t(pc.tv_nsec) : 0;
+
+    if (!first) {
+        static char line[2048];
+        int at = 0;
+        const double fps = nf / wall;
+        fpAdd(line, sizeof(line), at, "sec t=%.0f fps=%.1f frames=%d", t - fp.start, fps, nf);
+        if (nft)
+            fpAdd(line, sizeof(line), at, " ft_avg=%.1f ft_p95=%.1f ft_max=%.1f", ft_avg, ft_p95, ft_max);
+        else
+            fpAdd(line, sizeof(line), at, " no_frame_ms=%.0f", double(since_last) / 1e6);
+        fpAdd(line, sizeof(line), at, " cores=%s", cores_at ? cores : "-");
+        for (int g = 0; g < kGroupCount; g++) {
+            fpAdd(line, sizeof(line), at, " %s_busy=%.0f", kGroupNames[g], busy[g]);
+            if (g == kGCore || g == kGGpu || g == kGVk) {
+                for (int c = 0; c < kCatCount; c++)
+                    fpAdd(line, sizeof(line), at, " %s_%s=%.1f", kGroupNames[g], kCatNames[c], cat[g][c]);
+                fpAdd(line, sizeof(line), at, " %s_preempt=%.1f", kGroupNames[g], preempt[g]);
+            }
+        }
+        if (core_threads)
+            fpAdd(line, sizeof(line), at, " core_missed=%.1f", missed_core / core_threads);
+        if (proc_cpu && fp.proc_cpu) {
+            const double proc = double(proc_cpu - fp.proc_cpu) / 1e9 / wall * 100.0;
+            fpAdd(line, sizeof(line), at, " proc_busy=%.0f unreg_busy=%.0f", proc, std::max(0.0, proc - registered_busy));
+        }
+        if (ps4_profile_jit_counters) {
+            const double fault_us = double(jit[2] - fp.jit[2]) + double(jit[3] - fp.jit[3]) * double(jit[6]) / 1000.0;
+            fpAdd(line, sizeof(line), at, " compile_ms=%.1f compiles=%llu faults=%llu fault_ms=%.2f pipelines=%llu",
+                  double(jit[0] - fp.jit[0]) / 1000.0 / wall, jit[1] - fp.jit[1], jit[4] - fp.jit[4], fault_us / 1000.0 / wall,
+                  jit[5] - fp.jit[5]);
+        }
+        if (ps4_svc_counts)
+            fpAdd(line, sizeof(line), at, " svc=%llu ipc=%llu", svc - fp.svc, ipc - fp.ipc);
+        if (ac_ps4_get_gpu_busy) {
+            if (gpu_span > fp.gpu_span)
+                fpAdd(line, sizeof(line), at, " gpu_busy=%.1f", 100.0 * double(gpu_busy - fp.gpu_busy) / double(gpu_span - fp.gpu_span));
+            else
+                fpAdd(line, sizeof(line), at, " gpu_busy=0");
+        }
+        if (ps4_gpu_wait_us)
+            fpAdd(line, sizeof(line), at, " gpu_hostwait=%.1f", double(gpu_wait - fp.gpu_wait) / 1e4 / wall);
+        fpAdd(line, sizeof(line), at, "\n");
+        writeLine(fp.fd, line);
+        // Once: the GPU clock the timestamps count (span ticks per second of wall time), a check of
+        // the gpu_busy figures (they are a ratio of two of its tick counts).
+        if (!fp.gpu_clock_noted && fp.gpu_span0 != 0 && t - fp.gpu_wall0 >= 20.0 && gpu_span > fp.gpu_span0) {
+            fp.gpu_clock_noted = true;
+            snprintf(line, sizeof(line), "# GPU timestamp clock ~%.1f MHz (span ticks per wall second over %.0f s)\n",
+                     double(gpu_span - fp.gpu_span0) / (t - fp.gpu_wall0) / 1e6, t - fp.gpu_wall0);
+            writeLine(fp.fd, line);
+        }
+    }
+    if (fp.gpu_span0 == 0 && gpu_span != 0) {
+        fp.gpu_span0 = gpu_span;
+        fp.gpu_wall0 = t;
+    }
+    for (int i = 0; i < 7; i++)
+        fp.jit[i] = jit[i];
+    fp.svc = svc;
+    fp.ipc = ipc;
+    fp.gpu_wait = gpu_wait;
+    fp.gpu_busy = gpu_busy;
+    fp.gpu_span = gpu_span;
+    fp.proc_cpu = proc_cpu;
+
+    // Every 10 s: placement.
+    if (t - fp.last_place < 10.0)
+        return;
+    const double place_wall = t - fp.last_place;
+    fp.last_place = t;
+    const uint64_t rounds = fp.sends - fp.place_sends_seen;
+    fp.place_sends_seen = fp.sends;
+    if (rounds == 0 || !g_get_current_cpu)
+        return;
+    double load[kMaxCpus] = {};
+    struct Top {
+        int thread;
+        double share;
+    } top[kMaxCpus][3] = {};
+    static char line[1024];
+    for (int i = 0; i < threads; i++) {
+        ThreadSamples& th = g_threads[i];
+        uint32_t d[kMaxCpus], running = 0;
+        for (int c = 0; c < kMaxCpus; c++) {
+            const uint32_t v = th.on_cpu[c].load(std::memory_order_relaxed);
+            d[c] = v - th.place_seen[c];
+            th.place_seen[c] = v;
+            running += d[c];
+        }
+        const double run_share = 100.0 * running / double(rounds);
+        if (run_share < 2.0)
+            continue;
+        for (int c = 0; c < kMaxCpus; c++) {
+            const double s = 100.0 * d[c] / double(rounds);
+            load[c] += s;
+            for (int k = 0; k < 3; k++)
+                if (s > top[c][k].share) {
+                    for (int m = 2; m > k; m--)
+                        top[c][m] = top[c][m - 1];
+                    top[c][k] = {i, s};
+                    break;
+                }
+        }
+        int prio = 0;
+        unsigned long long mask = 0;
+        void* const sce = th.sce_thread.load(std::memory_order_relaxed);
+        if (sce) {
+            scePthreadGetprio(sce, &prio);
+            scePthreadGetaffinity(sce, &mask);
+        }
+        int at = 0;
+        fpAdd(line, sizeof(line), at, "place t=%.0f thread=%s running=%.0f prio=%d affinity=%#llx on=", t - fp.start, th.name,
+              run_share, prio, mask);
+        bool any = false;
+        for (int c = 0; c < kMaxCpus; c++)
+            if (d[c] * 100 >= running) { // >= 1% of its running samples
+                fpAdd(line, sizeof(line), at, "%s%d:%.0f", any ? "," : "", c, 100.0 * d[c] / running);
+                any = true;
+            }
+        fpAdd(line, sizeof(line), at, "\n");
+        writeLine(fp.fd, line);
+    }
+    int at = 0;
+    fpAdd(line, sizeof(line), at, "coreload t=%.0f window=%.0f", t - fp.start, place_wall);
+    for (int c = 0; c < kMaxCpus; c++) {
+        fpAdd(line, sizeof(line), at, " cpu%d=%.0f[", c, load[c]);
+        for (int k = 0; k < 3 && top[c][k].share >= 3.0; k++)
+            fpAdd(line, sizeof(line), at, "%s%s:%.0f", k ? "," : "", g_threads[top[c][k].thread].name, top[c][k].share);
+        fpAdd(line, sizeof(line), at, "]");
+    }
+    fpAdd(line, sizeof(line), at, "\n");
+    writeLine(fp.fd, line);
+}
+
+void* findSymbol(const char* name) {
+    int handles[256];
+    size_t count = 0;
+    if (sceKernelGetModuleList(handles, sizeof(handles) / sizeof(handles[0]), &count) != 0)
+        return nullptr;
+    for (size_t i = 0; i < count && i < sizeof(handles) / sizeof(handles[0]); i++) {
+        void* p = nullptr;
+        if (sceKernelDlsym(handles[i], name, &p) == 0 && p)
+            return p;
+    }
+    return nullptr;
+}
+
+// The kinds of the system functions the app calls most for waiting (see sysCat).
+void initWaitFns() {
+    g_get_current_cpu = reinterpret_cast<GetCurrentCpuFn>(findSymbol("sceKernelGetCurrentCpu"));
+    int n = 0;
+    const auto add = [&n](void* f, FrameCat c) {
+        if (f && n < int(sizeof(g_wait_fns) / sizeof(g_wait_fns[0])))
+            g_wait_fns[n++] = {reinterpret_cast<uintptr_t>(f), c};
+    };
+    add(reinterpret_cast<void*>(&pthread_mutex_lock), kCatLock);
+    add(reinterpret_cast<void*>(&pthread_mutex_timedlock), kCatLock);
+    add(reinterpret_cast<void*>(&pthread_rwlock_rdlock), kCatLock);
+    add(reinterpret_cast<void*>(&pthread_rwlock_wrlock), kCatLock);
+    add(reinterpret_cast<void*>(&pthread_cond_wait), kCatWait);
+    add(reinterpret_cast<void*>(&pthread_cond_timedwait), kCatWait);
+    add(reinterpret_cast<void*>(&pthread_barrier_wait), kCatWait);
+    add(reinterpret_cast<void*>(&sem_wait), kCatWait);
+    add(reinterpret_cast<void*>(&sem_timedwait), kCatWait);
+    add(reinterpret_cast<void*>(&nanosleep), kCatWait);
+    add(reinterpret_cast<void*>(&usleep), kCatWait);
+    add(reinterpret_cast<void*>(&sched_yield), kCatWait);
+    add(reinterpret_cast<void*>(&poll), kCatWait);
+    add(reinterpret_cast<void*>(&select), kCatWait);
+    add(reinterpret_cast<void*>(&sceKernelUsleep), kCatWait);
+    add(reinterpret_cast<void*>(&sceKernelWaitEqueue), kCatGpuWait);
+    g_wait_fn_count = n;
+}
+
 void* samplerThread(void*) {
     ps4_sampler_register_thread("sampler");
     const int fd = open("/data/switch-emu/logs/samples.log", O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -631,9 +1146,31 @@ void* samplerThread(void*) {
     snprintf(header, sizeof(header), "eden sampler: guest functions %s\n",
              g_guest_on.load() ? "on (gfn lines for CPUCore threads; profile-no-guest to disable)" : "off (no guest-PC markers)");
     writeLine(fd, header);
+    // 1.1.0 (agent AG): which build and game (for the matching eden-cli ELF: tools/profile-report.py).
+    snprintf(header, sizeof(header), "eden sampler: version %s, game %s\n",
+             ps4_running_version && ps4_running_version()[0] ? ps4_running_version() : "?",
+             ps4_menu_game_path ? ps4_menu_game_path() : "?");
+    writeLine(fd, header);
+    // 1.1.0: /data/switch-emu/profile-hz (a number, 50-1000): how often each thread is sampled
+    // (default 1000 a second - in practice ~500: the loop's own work and the sleep's granularity).
+    long hz = 1000;
+    if (FILE* f = fopen("/data/switch-emu/profile-hz", "r")) {
+        long v = 0;
+        if (fscanf(f, "%ld", &v) == 1 && v >= 50 && v <= 1000)
+            hz = v;
+        fclose(f);
+    }
+    initWaitFns();
+    frameProfileStart();
+    {
+        char line[160];
+        snprintf(line, sizeof(line), "sampler: %ld Hz (profile-hz), frame profile in logs/frametime.log (%s)", hz,
+                 g_fp.fd >= 0 ? "open" : "could not open");
+        ps4_boot_trace(line);
+    }
     const double start = now();
     double window_start = start;
-    const timespec period = {0, 1000000};
+    const timespec period = {0, 1000000000L / hz};
     for (;;) {
         nanosleep(&period, nullptr);
         const int threads = g_thread_count.load(std::memory_order_acquire);
@@ -648,7 +1185,9 @@ void* samplerThread(void*) {
                     g_threads[i].guest.store(static_cast<uint64_t*>(calloc(2 * kMaxSamples, sizeof(uint64_t))),
                                              std::memory_order_release);
         for (int i = 0; i < threads; i++)
-            pthread_kill(g_threads[i].thread.load(std::memory_order_relaxed), kSigProf);
+            signalSlot(i, kSigProf); // 1.1.0: live slots only
+        g_fp.sends++;
+        frameProfileTick();
         if (now() - window_start >= 10.0) {
             const double window_seconds = now() - window_start;
             for (int i = 0; i < threads; i++)
@@ -666,13 +1205,32 @@ extern "C" const char* ps4_sampler_thread_name() {
     const pthread_t self = pthread_self();
     const int threads = g_thread_count.load(std::memory_order_acquire);
     for (int i = 0; i < threads; i++)
-        if (g_threads[i].thread.load(std::memory_order_relaxed) == self)
+        if (slotIsSelf(g_threads[i], self))
             return g_threads[i].name;
     return nullptr;
 }
 
 // Called by Common::SetCurrentThreadName: every named Eden thread can be sampled.
 extern "C" void ps4_sampler_register_thread(const char* name) {
+    // 1.1.0: a thread of the same name that unregistered left its slot dead: reuse it (its sample
+    // counts carry on as one thread of that name; the reports already merge same-name threads).
+    char wanted[sizeof(g_threads[0].name)];
+    snprintf(wanted, sizeof(wanted), "%s", name ? name : "?");
+    const int known = g_thread_count.load(std::memory_order_acquire);
+    for (int i = 0; i < known; i++) {
+        ThreadSamples& t = g_threads[i];
+        int dead = kSlotDead;
+        if (t.state.load(std::memory_order_relaxed) != kSlotDead || strcmp(t.name, wanted) != 0 ||
+            !t.state.compare_exchange_strong(dead, kSlotClaimed, std::memory_order_acq_rel))
+            continue;
+        int here = 0;
+        t.stack_hint.store(reinterpret_cast<uintptr_t>(&here));
+        t.map_start = t.map_end = 0;
+        t.thread.store(pthread_self());
+        t.sce_thread.store(scePthreadSelf());
+        t.state.store(kSlotLive, std::memory_order_seq_cst);
+        return;
+    }
     const int index = g_thread_count.load();
     if (index >= kMaxThreads)
         return;
@@ -681,7 +1239,31 @@ extern "C" void ps4_sampler_register_thread(const char* name) {
     g_threads[index].stack_hint.store(reinterpret_cast<uintptr_t>(&here));
     g_threads[index].thread.store(pthread_self());
     g_threads[index].sce_thread.store(scePthreadSelf());
+    g_threads[index].state.store(kSlotLive, std::memory_order_seq_cst);
     g_thread_count.store(index + 1, std::memory_order_release);
+}
+
+// 1.1.0 (agent AI): called by a registered thread right before it exits (Host1x CDmaPusher threads
+// come and go with the game's video channels). Its slot stops being signalled and matched, and a
+// later thread of the same name reuses it. Returns once no sender can still signal this thread.
+extern "C" void ps4_sampler_unregister_thread() {
+    const pthread_t self = pthread_self();
+    const int threads = g_thread_count.load(std::memory_order_acquire);
+    for (int i = 0; i < threads; i++) {
+        ThreadSamples& t = g_threads[i];
+        int live = kSlotLive;
+        if (t.thread.load(std::memory_order_relaxed) != self ||
+            !t.state.compare_exchange_strong(live, kSlotDying, std::memory_order_seq_cst))
+            continue;
+        const timespec step = {0, 100000}; // 0.1 ms
+        while (t.signallers.load(std::memory_order_seq_cst) != 0)
+            nanosleep(&step, nullptr);
+        // A syscall after the last possible send: a signal already sent to this thread is
+        // delivered (its handler still finds the dying slot) before the thread goes on to exit.
+        nanosleep(&step, nullptr);
+        t.state.store(kSlotDead, std::memory_order_release);
+        return;
+    }
 }
 
 extern "C" void ps4_sampler_start() {
@@ -732,6 +1314,30 @@ extern "C" void ps4_sampler_jit_region(const void* begin, const void* end, int a
             }
     }
     pthread_mutex_unlock(&g_guest_mutex);
+}
+
+// 1.1.0 (agent AG): a dynarmic code cache's prelude [begin, prelude_end) (BlockOfCode::PreludeComplete),
+// for the frame profile's "disp" kind. Kept whether or not the profiler runs (two stores).
+extern "C" void ps4_sampler_jit_prelude(const void* begin, const void* prelude_end) {
+    pthread_mutex_lock(&g_guest_mutex);
+    for (PreludeRange& p : g_preludes)
+        if (p.begin.load(std::memory_order_relaxed) == 0 ||
+            p.begin.load(std::memory_order_relaxed) == reinterpret_cast<uintptr_t>(begin)) {
+            p.end.store(reinterpret_cast<uintptr_t>(prelude_end), std::memory_order_relaxed);
+            p.begin.store(reinterpret_cast<uintptr_t>(begin), std::memory_order_release);
+            break;
+        }
+    pthread_mutex_unlock(&g_guest_mutex);
+}
+
+// 1.1.0 (agent AG): a game frame ended (PerfStats::EndGameFrame, the renderer's thread). Only while
+// the profiler runs: one clock read and two stores.
+extern "C" void ps4_profile_frame() {
+    if (!g_on.load(std::memory_order_relaxed))
+        return;
+    const uint64_t head = g_frame_head.load(std::memory_order_relaxed);
+    g_frame_ns[head % kFrameRing].store(monoNs(), std::memory_order_relaxed);
+    g_frame_head.store(head + 1, std::memory_order_release);
 }
 
 // 0.5.0: a core's A64JitState (r15 in JIT code) and where X30 is in it.
@@ -789,7 +1395,7 @@ void hangHandler(int, siginfo_t*, void* context) {
     const pthread_t self = pthread_self();
     const int threads = g_thread_count.load(std::memory_order_acquire);
     for (int i = 0; i < threads; i++) {
-        if (g_threads[i].thread.load(std::memory_order_relaxed) != self)
+        if (!slotIsSelf(g_threads[i], self))
             continue;
         HangSlot& h = g_hang[i];
         const auto* regs = reinterpret_cast<const uint64_t*>(static_cast<char*>(context) + kMcontextOffset);
@@ -868,7 +1474,7 @@ void dumpHang(uint64_t seconds_stuck) {
         if (t == self)
             continue;
         g_hang[i].state.store(1, std::memory_order_release);
-        pthread_kill(t, kSigHang);
+        signalSlot(i, kSigHang); // 1.1.0: live slots only
     }
     const timespec wait = {0, 300000000};
     nanosleep(&wait, nullptr);
@@ -892,8 +1498,9 @@ void dumpHang(uint64_t seconds_stuck) {
     emit(buf);
     const uintptr_t text = reinterpret_cast<uintptr_t>(__text_start);
     for (int i = 0; i < threads; i++) {
-        if (g_threads[i].thread.load(std::memory_order_relaxed) == self)
-            continue;
+        if (g_threads[i].thread.load(std::memory_order_relaxed) == self ||
+            g_threads[i].state.load(std::memory_order_acquire) == kSlotDead)
+            continue; // 1.1.0: an exited thread
         const HangSlot& h = g_hang[i];
         at = put(buf, 0, sizeof(buf), g_threads[i].name);
         if (h.state.load(std::memory_order_acquire) != 2) {
@@ -1065,7 +1672,8 @@ void guardsTick(double t, double stuck_for) {
             for (int i = 0; i < threads && i < kMaxThreads; i++) {
                 void* const th = g_threads[i].sce_thread.load(std::memory_order_relaxed);
                 g.saved_prio[i] = 0;
-                if (!th || !isCoreThread(g_threads[i].name))
+                if (!th || !isCoreThread(g_threads[i].name) ||
+                    g_threads[i].state.load(std::memory_order_acquire) != kSlotLive)
                     continue;
                 int prio = 0;
                 if (scePthreadGetprio(th, &prio) == 0 && prio < 720 && scePthreadSetprio(th, 720) == 0) {
@@ -1083,7 +1691,8 @@ void guardsTick(double t, double stuck_for) {
             if (t - g.healthy_since >= 3.0) {
                 for (int i = 0; i < threads && i < kMaxThreads; i++) {
                     void* const th = g_threads[i].sce_thread.load(std::memory_order_relaxed);
-                    if (th && g.saved_prio[i] != 0)
+                    if (th && g.saved_prio[i] != 0 &&
+                        g_threads[i].state.load(std::memory_order_acquire) == kSlotLive)
                         scePthreadSetprio(th, g.saved_prio[i]);
                     g.saved_prio[i] = 0;
                 }
@@ -1240,7 +1849,7 @@ void cpuHandler(int, siginfo_t*, void*) {
     const pthread_t self = pthread_self();
     const int threads = g_thread_count.load(std::memory_order_acquire);
     for (int i = threads - 1; i >= 0; i--) {
-        if (g_threads[i].thread.load(std::memory_order_relaxed) != self)
+        if (!slotIsSelf(g_threads[i], self))
             continue;
         timespec cpu, wall;
         if (clock_gettime(kThreadCpuClock, &cpu) == 0 && clock_gettime(CLOCK_MONOTONIC, &wall) == 0) {
@@ -1297,7 +1906,8 @@ extern "C" int ps4_thread_cpu_report(char* out, int cap) {
         if (!use[i])
             continue;
         asked_wall[i] = g_cpu[i].wall_ns.load(std::memory_order_acquire);
-        pthread_kill(g_threads[i].thread.load(std::memory_order_relaxed), kSigCpu);
+        if (!signalSlot(i, kSigCpu)) // 1.1.0: an exited thread doesn't answer: leave it out
+            use[i] = false;
     }
     // Up to 10 ms for the answers (a busy thread takes the signal at its next tick, a waiting one
     // at once); a thread that hasn't answered yet is left out of this line and counted next time.

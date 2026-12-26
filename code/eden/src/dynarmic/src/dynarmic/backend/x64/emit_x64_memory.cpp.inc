@@ -18,6 +18,10 @@ extern "C" __attribute__((weak)) int ps4_fastmem_take_fault_kind();
 // and the fault-region histogram (externals/ps4sup/stub.cpp, /data/switch-emu/jit-fault-regions).
 extern "C" __attribute__((weak)) unsigned long long ps4_jit_fault_host_address();
 extern "C" __attribute__((weak)) void ps4_fault_region_note(unsigned long long guest_address, int kind);
+// 1.1.0 (agent AU, externals/ps4sup/stub.cpp): per-block fault table for the "jit: 1.1.0 fault blocks"
+// line - the faulting block's guest PC, the guest address, the fault kind, and what the handler did
+// (bit 0: the fault added a mark, bit 1: old copy, bit 2: the block was invalidated).
+extern "C" __attribute__((weak)) void ps4_fault_pc_note(unsigned long long guest_pc, unsigned long long guest_address, int kind, int what);
 #endif
 #define AxxEmitContext CONCATENATE_TOKENS(Axx, EmitContext)
 #define AxxJitState CONCATENATE_TOKENS(Axx, JitState)
@@ -27,22 +31,79 @@ namespace {
 using Vector = std::array<u64, 2>;
 }
 
+#if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4Fastmem (host builds: tests)
+namespace {
+/// 1.1.0 jit-base-mark (ps4_fastmem_share.h): the IR name of the value a memory access's address is
+/// "+ immediate" from (Add32/Add64 with an immediate and no carry-in, followed a few levels), or of
+/// the address itself; 0 for an immediate address (or an unnamed value).
+const IR::Inst* PS4AddressRoot(const IR::Inst* inst) {
+    IR::Value v = inst->GetArg(1);
+    for (int depth = 0; depth < 8 && !v.IsImmediate(); depth++) {
+        const IR::Inst* const a = v.GetInst();
+        const IR::Opcode op = a->GetOpcode();
+        if ((op == IR::Opcode::Add64 || op == IR::Opcode::Add32) && !a->GetArg(0).IsImmediate() && a->GetArg(1).IsImmediate()
+            && a->GetArg(2).IsImmediate() && !a->GetArg(2).GetU1()) {
+            v = a->GetArg(0);
+            continue;
+        }
+        return a;
+    }
+    return v.IsImmediate() ? nullptr : v.GetInst();
+}
+unsigned PS4AddressBase(const IR::Inst* inst) {
+    const IR::Inst* const root = PS4AddressRoot(inst);
+    return root ? root->GetName() : 0;
+}
+/// 1.1.0 jit-sp-pagetable: the address is the guest SP + immediate.
+bool PS4AddressIsSp(const IR::Inst* inst) {
+    const IR::Inst* const root = PS4AddressRoot(inst);
+    return root && root->GetOpcode() == IR::Opcode::A64GetSP;
+}
+}  // namespace
+#endif
+
 std::optional<AxxEmitX64::DoNotFastmemMarker> AxxEmitX64::ShouldFastmem(AxxEmitContext& ctx, IR::Inst* inst) const {
     if (!conf.fastmem_pointer || !exception_handler.SupportsFastmem()) {
         return std::nullopt;
     }
 
     const auto marker = std::make_tuple(ctx.Location(), inst->GetName());
+#if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4Fastmem (host builds: tests)
+    if (ps4_sp_pagetable_block && PS4AddressIsSp(inst)) // 1.1.0 jit-sp-pagetable (switched on)
+        return std::nullopt;
+#endif
     if (do_not_fastmem.count(marker) > 0) {
         return std::nullopt;
     }
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4Fastmem (host builds: tests)
     // PS4: an access (0.3.0, per-site mode) or a whole block that faulted once, on any core, uses
     // no fastmem (ps4_fastmem_share.h).
-    if (!ps4_fault_legacy &&
-        PS4Fastmem::IsMarked(*conf.fastmem_pointer, static_cast<IR::LocationDescriptor>(ctx.Location()).Value(), ps4_is_a64,
-                             inst->GetName(), ps4_per_site)) {
-        return std::nullopt;
+    if (!ps4_fault_legacy) {
+        const u64 location = static_cast<IR::LocationDescriptor>(ctx.Location()).Value();
+        bool marked;
+        if (ps4_mark_cache) {
+            // 1.1.0 (agent AV) jit-mark-cache: the block's marks once per Emit (PS4Fastmem::GetBlockMarks);
+            // per-access lookups only when the block has site/base marks. Same answers as IsMarked.
+            if (!ps4_mark_cache_valid || ps4_mark_cache_location != location) {
+                const PS4Fastmem::BlockMarkState st = PS4Fastmem::GetBlockMarks(*conf.fastmem_pointer, location, ps4_is_a64);
+                ps4_mark_cache_valid = true;
+                ps4_mark_cache_location = location;
+                ps4_mark_cache_block = st.block;
+                ps4_mark_cache_sites = st.sites;
+            }
+            if (ps4_mark_cache_block)
+                marked = true;
+            else if (!ps4_per_site || !ps4_mark_cache_sites)
+                marked = false;
+            else
+                marked = PS4Fastmem::IsMarked(*conf.fastmem_pointer, location, ps4_is_a64, inst->GetName(), ps4_per_site,
+                                              ps4_base_mark ? PS4AddressBase(inst) : 0);
+        } else {
+            marked = PS4Fastmem::IsMarked(*conf.fastmem_pointer, location, ps4_is_a64, inst->GetName(), ps4_per_site,
+                                          ps4_base_mark ? PS4AddressBase(inst) : 0);
+        }
+        if (marked)
+            return std::nullopt;
     }
 #endif
     return marker;
@@ -87,9 +148,23 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
 #endif
                 // jit-unmappable-block: the page can never be mapped - the whole block at once.
                 const bool whole_block = !ps4_per_site || (ps4_unmappable_block && fault_kind == 4);
-                const bool new_mark = !whole_block
-                    ? PS4Fastmem::MarkSite(*conf.fastmem_pointer, std::get<0>(marker).Value(), ps4_is_a64, std::get<1>(marker), this)
+                bool new_mark = !whole_block
+                    ? PS4Fastmem::MarkSite(*conf.fastmem_pointer, std::get<0>(marker).Value(), ps4_is_a64, std::get<1>(marker), this,
+                                           ps4_base_mark ? iter->second.ps4_base : 0)
                     : PS4Fastmem::Mark(*conf.fastmem_pointer, std::get<0>(marker).Value(), ps4_is_a64, this);
+                // 1.1.0 jit-sp-pagetable: count unmappable faults at SP-based accesses.
+                if (fault_kind == 4 && iter->second.ps4_sp) {
+                    PS4Fastmem::Stat(PS4Fastmem::SpFault);
+                    if (ps4_sp_pagetable && PS4Fastmem::NoteSpFault())
+                        PS4Fastmem::Stat(PS4Fastmem::SpPageTableActivated);
+                }
+                // 1.1.0 jit-base-mark: the page can never be mapped - the block's other accesses off
+                // the same base hit it too; mark them now instead of one fault + recompile each.
+                if (!whole_block && ps4_base_mark && fault_kind == 4 && iter->second.ps4_base != 0 &&
+                    PS4Fastmem::MarkBase(*conf.fastmem_pointer, std::get<0>(marker).Value(), ps4_is_a64, iter->second.ps4_base, this)) {
+                    PS4Fastmem::Stat(PS4Fastmem::BaseMarked);
+                    new_mark = true; // (also when the site itself was marked before and its base was not)
+                }
                 if (new_mark) {
                     PS4Fastmem::Stat(PS4Fastmem::BlockMarked);
                 } else {
@@ -102,7 +177,26 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
                     // An old copy: the current one (compiled after the mark, without fastmem) stays -
                     // unless this fault added a site mark the current copy was compiled without.
                     invalidate = current || (ps4_per_site && new_mark);
+                } else if (ps4_stale_fix) {
+                    // 1.1.0 jit-stale-fault (shared cache, no site patching there): the same rule.
+                    // Every new mark invalidates the copy that is current at that moment (under the
+                    // compile lock, which this handler holds), so a copy that is current now and
+                    // isn't the faulting one was compiled after this site's mark: keep it.
+                    invalidate = current || new_mark;
+                    if (!invalidate)
+                        PS4Fastmem::Stat(PS4Fastmem::StaleKept);
                 }
+                // jit-stale-fault: this core's next dispatch of the block must not jump straight back
+                // into this (now dropped) copy through its fast dispatch table or RSB - each such
+                // entry faulted again until the core happened to drain the invalidation log.
+                if (ps4_stale_fix && ps4_fault_forget && ps4_fault_forget(this, std::get<0>(marker).Value()))
+                    PS4Fastmem::Stat(PS4Fastmem::FaultRedispatch);
+#ifdef __OPENORBIS__
+                if (ps4_fault_pc_note && ps4_jit_fault_host_address)
+                    ps4_fault_pc_note(static_cast<unsigned long long>(Axx::LocationDescriptor{std::get<0>(marker)}.PC()),
+                                      ps4_jit_fault_host_address() - static_cast<unsigned long long>(*conf.fastmem_pointer), fault_kind,
+                                      (new_mark ? 1 : 0) | (current ? 0 : 2) | (invalidate ? 4 : 0));
+#endif
             }
             PS4Fastmem::Stat(PS4Fastmem::Recompile);
             if (invalidate) {
@@ -272,6 +366,8 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr + static_cast<size_t>(disp), ordered);
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4Fastmem (host builds: tests)
         const std::size_t ps4_len = static_cast<std::size_t>(code.getCurr() - static_cast<const u8*>(location));
+        const u32 ps4_base = ps4_base_mark ? PS4AddressBase(inst) : 0;
+        const bool ps4_sp = PS4AddressIsSp(inst);
 #endif
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
@@ -307,6 +403,10 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
                     conf.recompile_on_fastmem_failure,
                 });
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4Fastmem (host builds: tests)
+            if (ps4_emplaced.second) {
+                ps4_emplaced.first->second.ps4_base = ps4_base; // 1.1.0 jit-base-mark
+                ps4_emplaced.first->second.ps4_sp = ps4_sp;     // 1.1.0 jit-sp-pagetable
+            }
             if (ps4_site_patch && ps4_emplaced.second) {
                 ps4_emplaced.first->second.ps4_slow = ps4_slow;
                 ps4_emplaced.first->second.ps4_len = static_cast<u8>(std::min<std::size_t>(ps4_len, 255));
@@ -397,6 +497,8 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
         const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr + static_cast<size_t>(disp), value_idx, ordered);
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4Fastmem (host builds: tests)
         const std::size_t ps4_len = static_cast<std::size_t>(code.getCurr() - static_cast<const u8*>(location));
+        const u32 ps4_base = ps4_base_mark ? PS4AddressBase(inst) : 0;
+        const bool ps4_sp = PS4AddressIsSp(inst);
 #endif
 
         ctx.deferred_emits.emplace_back([=, this, &ctx] {
@@ -432,6 +534,10 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
                     conf.recompile_on_fastmem_failure,
                 });
 #if defined(__OPENORBIS__) || defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) // PS4Fastmem (host builds: tests)
+            if (ps4_emplaced.second) {
+                ps4_emplaced.first->second.ps4_base = ps4_base; // 1.1.0 jit-base-mark
+                ps4_emplaced.first->second.ps4_sp = ps4_sp;     // 1.1.0 jit-sp-pagetable
+            }
             if (ps4_site_patch && ps4_emplaced.second) {
                 ps4_emplaced.first->second.ps4_slow = ps4_slow;
                 ps4_emplaced.first->second.ps4_len = static_cast<u8>(std::min<std::size_t>(ps4_len, 255));

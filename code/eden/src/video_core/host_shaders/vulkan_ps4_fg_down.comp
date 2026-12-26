@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// 1.1.0 (agent BG) Smooth frames, optical-flow-lite pass 2 of 7: L1 (1/16 resolution) = the mean of
+// each 4x4 block of L0, coordinates clamped at the edges. Reference: flow_ref.py (down_l1).
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, r32f) uniform readonly image2D l0_h;
+layout(binding = 1, r32f) uniform readonly image2D l0_f;
+layout(binding = 2, r32f) uniform writeonly image2D l1_h;
+layout(binding = 3, r32f) uniform writeonly image2D l1_f;
+
+layout(push_constant) uniform Dims {
+    ivec4 lv;   // W0, H0, W1, H1
+    ivec4 grid; // CW, CH, RW, RH
+};
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= lv.z || p.y >= lv.w) {
+        return;
+    }
+    const ivec2 hi = lv.xy - 1;
+    float sh = 0.0;
+    float sf = 0.0;
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            const ivec2 q = clamp(4 * p + ivec2(i, j), ivec2(0), hi);
+            sh += imageLoad(l0_h, q).r;
+            sf += imageLoad(l0_f, q).r;
+        }
+    }
+    imageStore(l1_h, p, vec4(sh * (1.0 / 16.0)));
+    imageStore(l1_f, p, vec4(sf * (1.0 / 16.0)));
+}

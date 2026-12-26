@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "install_id": "0123456789abcdef0123456789abcdef",
+  "kind": "crash",
+  "model": "PS4 Slim",
+  "game": "Relay Test Game",
+  "title_id": "0100000000010000",
+  "game_version": "1.0.0",
+  "app_version": "1.2.0-test",
+  "avg_fps": 24.5,
+  "minutes": 7,
+  "crash": "=== signal 11 (code 2), fault address 0x0, thread GPU\nrip 0x8001234 elf 0x401234, rsp 0x7ee000000, text at 0x400000\ncode addresses on the stack (elf):\n  [rsp+0x8] 0x401111\n",
+  "trace": "[ 100.000] [int 13092 KiB, flex 253 MiB, dmem 1798 MiB] perf: game 24.5 fps, emulation speed 100%\ncrashed (see crash.log)\n"
+}

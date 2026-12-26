@@ -8,22 +8,56 @@
 
 #include "dynarmic/frontend/A64/translate/a64_translate.h"
 
+#include <algorithm>
+#include <array>
+#include <utility>
+#include <variant>
+
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 #include "dynarmic/frontend/A64/decoder/a64.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/terminal.h"
 
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+#include <atomic>
+// 1.1.0 (agent BA), host tests only: how many unconditional branches jit-follow-b followed.
+static std::atomic<unsigned long long> g_ps4_ba_follows{0};
+extern "C" unsigned long long dynarmic_ps4_ba_follows() {
+    return g_ps4_ba_follows.load();
+}
+#endif
+
 namespace Dynarmic::A64 {
 
 void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
     const bool single_step = descriptor.SingleStepping();
-    TranslatorVisitor visitor{block, descriptor, std::move(options)};
+    TranslatorVisitor visitor{block, descriptor, options};
+
+    // 1.1.0 jit-follow-b (common/ps4_codegen_flags.h): a plain `b` to a target in the block's first
+    // guest page that is not yet part of the block continues the block there. The pieces' guest
+    // ranges are kept for the block's invalidation span.
+    const bool follow_b = options.follow_unconditional_branches && !single_step;
+    constexpr size_t kMaxFollows = 2;  // bounds the code duplicated into a block
+    constexpr size_t kMaxInstructionsBeforeFollow = 64;
+    std::array<std::pair<u64, u64>, kMaxFollows + 1> pieces{};  // [begin, end) of the translated pieces
+    size_t follows = 0;
+    size_t instructions = 0;
+    u64 piece_begin = descriptor.PC();
+    const auto in_block = [&](u64 target, u64 current_end) {
+        if (target >= piece_begin && target < current_end)
+            return true;
+        for (size_t i = 0; i < follows; i++)
+            if (target >= pieces[i].first && target < pieces[i].second)
+                return true;
+        return false;
+    };
 
     bool should_continue = true;
     do {
         const u64 pc = visitor.ir.current_location->PC();
-        if (const auto instruction = memory_read_code(pc)) {
+        std::optional<u32> instruction = memory_read_code(pc);
+        if (instruction) {
             if (auto decoder = Decode<TranslatorVisitor, bool>(visitor, *instruction)) {
                 should_continue = *decoder;
             } else {
@@ -34,6 +68,32 @@ void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFu
         }
         visitor.ir.current_location = visitor.ir.current_location->AdvancePC(4);
         block.CycleCount()++;
+        instructions++;
+
+        if (!should_continue && follow_b && follows < kMaxFollows && instructions <= kMaxInstructionsBeforeFollow
+            && instruction && (*instruction & 0xFC000000u) == 0x14000000u) {  // B imm26 (not BL)
+            const IR::Term::Terminal term = block.GetTerminal();
+            const auto* leaf = std::get_if<IR::Term::LeafTerminal>(&term);
+            const auto* link = leaf ? std::get_if<IR::Term::LinkBlockFast>(leaf) : nullptr;
+            if (link) {
+                const LocationDescriptor next{link->next};
+                const u64 target = next.PC();
+                if (next == visitor.ir.current_location->SetPC(target)  // same FPCR / flags
+                    && (target >> 12) == (descriptor.PC() >> 12)
+                    && !in_block(target, pc + 4)
+                    && memory_read_code(target).has_value()) {
+                    pieces[follows] = {piece_begin, pc + 4};
+                    follows++;
+                    piece_begin = target;
+                    block.ReplaceTerminal(IR::Term::Terminal{});  // no terminal: translation goes on
+                    visitor.ir.current_location = next;
+                    should_continue = true;
+#if defined(DYNARMIC_PS4_FASTMEM_HOST_TEST) && !defined(__OPENORBIS__)
+                    g_ps4_ba_follows++;
+#endif
+                }
+            }
+        }
     } while (should_continue && !single_step);
 
     if (single_step && should_continue) {
@@ -41,6 +101,14 @@ void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFu
     }
     ASSERT(block.HasTerminal() && "Terminal has not been set");
     block.SetEndLocation(*visitor.ir.current_location);
+    if (follows != 0) {
+        u64 lo = piece_begin, hi = visitor.ir.current_location->PC();
+        for (size_t i = 0; i < follows; i++) {
+            lo = std::min(lo, pieces[i].first);
+            hi = std::max(hi, pieces[i].second);
+        }
+        block.SetGuestSpan(lo, hi);
+    }
 }
 
 bool TranslateSingleInstruction(IR::Block& block, LocationDescriptor descriptor, u32 instruction) {

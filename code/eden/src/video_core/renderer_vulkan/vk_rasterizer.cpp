@@ -254,6 +254,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func) {
     }
     std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
     DrainCpuWrites(); // gpu-write-defer (no-op when nothing is queued)
+    texture_cache.PS4AllocPressurePoint(); // 1.1.0 alloc-guard: before this draw gathers anything
     // update engine as channel may be different.
     pipeline->SetEngine(maxwell3d, gpu_memory);
     if (!pipeline->Configure(is_indexed))
@@ -602,6 +603,7 @@ void RasterizerVulkan::DispatchCompute() {
     }
     std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};
     DrainCpuWrites(); // gpu-write-defer (no-op when nothing is queued)
+    texture_cache.PS4AllocPressurePoint(); // 1.1.0 alloc-guard: before this dispatch gathers anything
     if (!pipeline->Configure(*kepler_compute, *gpu_memory, scheduler, buffer_cache,
                              texture_cache)) {
         return;
@@ -1029,7 +1031,7 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
     }
     gpu_memory->WriteBlockUnsafe(address, memory.data(), copy_size);
     {
-        std::unique_lock<std::recursive_mutex> lock{buffer_cache.mutex};
+        std::unique_lock lock{buffer_cache.mutex};
         if (!buffer_cache.InlineMemory(*cpu_addr, copy_size, memory)) {
             buffer_cache.WriteMemory(*cpu_addr, copy_size);
         }

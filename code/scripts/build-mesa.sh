@@ -48,6 +48,7 @@ patch -s -p1 -d /build/dps4-mesa < /work/patches/ac_ps4_drm-waitlog.patch # log 
 patch -s -p1 -d /build/dps4-mesa < /work/patches/ac_ps4_drm-logprev.patch # keep the last run's radv-ps4.log
 patch -s -p1 -d /build/dps4-mesa < /work/patches/ac_ps4_drm-errno.patch # waits set errno (timeouts aren't failures)
 patch -s -p1 -d /build/dps4-mesa < /work/patches/ac_ps4_drm-submit-lock.patch # 0.3.0 flags: radv-submit-unlocked, radv-submitdone-flip, radv-wait-seq
+patch -s -p1 -d /build/dps4-mesa < /work/patches/ac_ps4_drm-quiet-oom.patch # 1.1.0: allocation failures rate-limited (flag radv-alloc-log: all)
 sed -i 's#/data/DolphinPS4#/data/switch-emu/logs#g' /build/dps4-mesa/port/mesa/ac_ps4_drm.c
 /build/dps4-mesa/scripts/build-mesa.sh "${1:-}"
 ls -la /build/build/mesa/src/amd/vulkan/libvulkan_radeon.a

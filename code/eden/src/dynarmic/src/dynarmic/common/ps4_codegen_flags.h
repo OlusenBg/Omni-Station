@@ -64,6 +64,87 @@ inline bool CodegenSetWWithoutZeroExtend() {
     return on;
 }
 
+// 1.1.0 (agent AR) jit-nzcv-lookahead (backend/x64/a64_nzcv_lookahead.h, a64_emit_x64.cpp): a block
+// that ends with an add/sub/cmp whose flags it stores, and whose every successor (the link targets)
+// sets all of N, Z, C, V within a few plain instructions before reading any of them, keeps NZCV in
+// the host flags instead of capturing and storing it (lahf/seto/mov). Every path that leaves the
+// JIT code there (halt, not-yet-linked target) stores it from the host flags first.
+// Opt-out: /data/switch-emu/jit-nzcv-lookahead-off (PC/host: EDEN_JIT_NZCV_LOOKAHEAD_OFF=1).
+inline bool CodegenNzcvLookahead() {
+    static const bool on = !detail::PS4CodegenOptOut("/data/switch-emu/jit-nzcv-lookahead-off", "EDEN_JIT_NZCV_LOOKAHEAD_OFF");
+    return on;
+}
+
+// 1.1.0 (agent AR) jit-ldp-walk (a64_emit_x64_memory.cpp PS4EmitMemoryGroup): in blocks compiled
+// without fastmem (page-table walk per access), 2-4 adjacent 32/64-bit loads or stores off one base
+// register (ldp/stp, and ldr/str pairs) do one page-table walk; when the span crosses a page or the
+// walk fails, each access takes its own slow path in order, as before.
+// Opt-out: /data/switch-emu/jit-ldp-walk-off (PC/host: EDEN_JIT_LDP_WALK_OFF=1).
+inline bool CodegenLdpWalk() {
+    static const bool on = !detail::PS4CodegenOptOut("/data/switch-emu/jit-ldp-walk-off", "EDEN_JIT_LDP_WALK_OFF");
+    return on;
+}
+
+// 1.1.0 (agent AV) jit-loc-hint (backend/x64/reg_alloc.cpp ValueLocation): the register allocator
+// finds where an IR value lives by scanning all ~96 host locations, several times per IR
+// instruction (~5% of a block compile). It now remembers the location it last found a value in (or
+// put it in) and checks that first. Compile speed only: a value is never in two locations, so the
+// answer, and the emitted code, are the same (byte-identical in the host compile bench).
+// Opt-out: /data/switch-emu/jit-loc-hint-off (PC/host: EDEN_JIT_LOC_HINT_OFF=1).
+inline bool CodegenLocHint() {
+    static const bool on = !detail::PS4CodegenOptOut("/data/switch-emu/jit-loc-hint-off", "EDEN_JIT_LOC_HINT_OFF");
+    return on;
+}
+
+// 1.1.0 (agent AV) jit-mark-cache (backend/x64/emit_x64_memory.cpp.inc ShouldFastmem): every guest
+// memory access of a compiled block asked PS4Fastmem::IsMarked whether it faulted before - a global
+// std::mutex plus up to three lookups in process-wide hash sets, 2-3 times per access (address
+// folding, ldp grouping, emission). Now the block's state is read once per compile (one lock); only a
+// block that has per-site/base marks does the per-access lookups. Same answers, same emitted code.
+// Opt-out: /data/switch-emu/jit-mark-cache-off (PC/host: EDEN_JIT_MARK_CACHE_OFF=1).
+inline bool CodegenMarkCache() {
+    static const bool on = !detail::PS4CodegenOptOut("/data/switch-emu/jit-mark-cache-off", "EDEN_JIT_MARK_CACHE_OFF");
+    return on;
+}
+
+// 1.1.0 (agent AZ) jit-a32-decode-table (frontend/A32/decoder/decode_table.h): the A32 decoders
+// (ASIMD, VFP, Thumb16, Thumb32) find an instruction's handler through a bucketed lookup table instead
+// of testing every pattern in order (with clang the old chain even re-parsed each pattern's bitstring
+// at run time). Compile speed only: the same handler is chosen for every encoding (exhaustive test).
+// Opt-out: /data/switch-emu/jit-a32-decode-table-off (PC/host: EDEN_JIT_A32_DECODE_TABLE_OFF=1).
+inline bool CodegenA32DecodeTable() {
+    static const bool on = !detail::PS4CodegenOptOut("/data/switch-emu/jit-a32-decode-table-off", "EDEN_JIT_A32_DECODE_TABLE_OFF");
+    return on;
+}
+
+// 1.1.0 (agent BA) jit-getset-wx (ir/opt_passes.cpp A64GetSetElimination): a 64-bit read of a guest
+// register that the same block wrote as a W register (`ldrb w8, [x0]` then `add x9, x1, x8` or
+// `lsl x2, x3, x8`: compilers use the X form because W writes zero the top half) used the value from
+// the JitState (a store, then a reload). It now uses the written value, zero-extended (free after a
+// movzx/32-bit op, else one `mov r32, r32`), and the store can go when the register is written again.
+// Off with check_halt_on_memory_access (as the whole pass is).
+// Opt-out: /data/switch-emu/jit-getset-wx-off (PC/host: EDEN_JIT_GETSET_WX_OFF=1).
+inline bool CodegenGetSetWX() {
+    static const bool on = !detail::PS4CodegenOptOut("/data/switch-emu/jit-getset-wx-off", "EDEN_JIT_GETSET_WX_OFF");
+    return on;
+}
+
+// 1.1.0 (agent BA) jit-follow-b (frontend/A64/translate/a64_translate.cpp): an unconditional `b`
+// (not bl, not `b .`) whose target is in the block's first 4 KiB guest page and not already part of
+// the block no longer ends the A64 block: translation goes on at the target (up to 2 times per block,
+// 64 instructions before a follow). The block then also covers the code between its pieces for
+// invalidation (one guest span [lowest PC, highest end)). The `b` was a plain jmp (LinkBlockFast, no
+// halt check), so halts and exits are unchanged; across the old boundary guest registers and NZCV
+// stay in host registers and dead JitState stores go. jit-nzcv-lookahead then also looks through
+// such a `b` at a link target (backend/x64/a64_nzcv_lookahead.h DeadAtFollowingB; the code read
+// there joins the block's invalidation ranges), e.g. Dread's K1 search loop block that falls into
+// `b A`. Off with single-step, cycle counting and check_halt_on_memory_access.
+// Opt-out: /data/switch-emu/jit-follow-b-off (PC/host: EDEN_JIT_FOLLOW_B_OFF=1).
+inline bool CodegenFollowB() {
+    static const bool on = !detail::PS4CodegenOptOut("/data/switch-emu/jit-follow-b-off", "EDEN_JIT_FOLLOW_B_OFF");
+    return on;
+}
+
 // 0.5.0 (agent U): guest-PC markers for the sampling profiler (research/guest-functions-0.5.0.md).
 // Every A64 block is preceded by 16 bytes that are never executed: `jmp $+16` (EB 0E), the tag
 // "PS4GPC" and the block's guest PC. The profiler (externals/ps4sup/sampler.cpp) walks back from a
@@ -78,7 +159,9 @@ inline bool CodegenGuestMarkers() {
 #ifdef __OPENORBIS__
     static const bool on = [] {
         struct stat st;
-        return stat("/data/switch-emu/profile", &st) == 0 && stat("/data/switch-emu/profile-guest", &st) == 0; // 0.5.0: opt-in (suspected Pico Park hang)
+        // 0.5.0: opt-in (suspected Pico Park hang); 1.1.0: the profiler is on by the setting or profiler-on
+        return (stat("/data/switch-emu/profile", &st) == 0 || stat("/data/switch-emu/profiler-on", &st) == 0) &&
+               stat("/data/switch-emu/profile-guest", &st) == 0;
     }();
 #else
     static const bool on = std::getenv("EDEN_JIT_GUEST_MARKERS") != nullptr;

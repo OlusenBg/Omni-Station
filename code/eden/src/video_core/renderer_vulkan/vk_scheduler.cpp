@@ -17,12 +17,14 @@
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/ps4_hang_diag.h"
+#include "video_core/ps4_wake_trim.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
+#include "video_core/texture_cache/ps4_memory.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -83,6 +85,7 @@ void Scheduler::WaitWorker() {
     // Ensure the queue is drained.
     {
         std::unique_lock ql{queue_mutex};
+        ++ps4_gpu_waiters; // 1.1.0 gpu-wake-trim: the worker wakes us when its pop empties the queue
         if (FG::VkFreezeGuard()) {
             // 0.8.2 vk-freeze-guard: re-check every 5 ms instead of trusting the worker's wake-up
             // (a lost one froze Metroid Dread here for good), and wake the worker again if it is
@@ -130,6 +133,7 @@ void Scheduler::WaitWorker() {
         } else {
             event_cv.wait(ql, [this] { return work_queue.empty(); });
         }
+        --ps4_gpu_waiters;
     }
 
     // Now wait for execution to finish.
@@ -138,6 +142,9 @@ void Scheduler::WaitWorker() {
 
 void Scheduler::DispatchWork() {
     if (chunk && !chunk->Empty()) {
+        // 1.1.0 gpu-wake-trim: notify only when the worker waits for work (count read under the
+        // same lock the worker holds while it checks the queue and starts waiting).
+        bool wake = true;
         {
             std::scoped_lock ql{queue_mutex};
             if (FG::VkFreezeGuard()) {
@@ -148,8 +155,13 @@ void Scheduler::DispatchWork() {
                 FG::vk_queue_depth.store(u32(work_queue.size() + 1), std::memory_order_relaxed);
             }
             work_queue.push(std::move(chunk));
+            if (VideoCommon::GpuWakeTrimEnabled()) {
+                wake = ps4_worker_waiters != 0;
+            }
         }
-        event_cv.notify_all();
+        if (wake) {
+            event_cv.notify_all();
+        }
         AcquireNewChunk();
     }
 }
@@ -346,7 +358,10 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
                 FG::vk_drained_us.store(FG::NowUs(), std::memory_order_relaxed);
             }
         }
-        event_cv.notify_all();
+        // 1.1.0 gpu-wake-trim: only WaitWorker waits for a pop, and only for an empty queue.
+        if (!VideoCommon::GpuWakeTrimEnabled() || (work_queue.empty() && ps4_gpu_waiters != 0)) {
+            event_cv.notify_all();
+        }
         return true;
     }};
 
@@ -365,7 +380,9 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
                     }
                     FG::vk_worker_idle.store(true, std::memory_order_relaxed);
                     const auto deadline = std::chrono::steady_clock::now() + kFreezeGuardRecheck;
+                    ++ps4_worker_waiters; // 1.1.0 gpu-wake-trim (under lk, like the queue check)
                     event_cv.wait_until(lk, stop_token, deadline, [this] { return !work_queue.empty(); });
+                    --ps4_worker_waiters;
                     FG::vk_worker_idle.store(false, std::memory_order_relaxed);
                     if (!work_queue.empty() && std::chrono::steady_clock::now() >= deadline) {
                         const long long queued_us =
@@ -378,7 +395,9 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
                     }
                 }
             } else {
+                ++ps4_worker_waiters; // 1.1.0 gpu-wake-trim
                 event_cv.wait(lk, stop_token, [&] { return TryPopQueue(work); });
+                --ps4_worker_waiters;
             }
 
             // If we've been asked to stop, we're done.
@@ -451,8 +470,46 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
 
         std::scoped_lock lock{submit_mutex};
-        switch (const VkResult result = master_semaphore->SubmitQueue(
-                    cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore, signal_value)) {
+        VkResult submit_result =
+            master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore, signal_value);
+#ifdef __OPENORBIS__
+        // 1.1.0 submit-oom-wait (agent AM; texture_cache/ps4_memory.h): TotK dev5 aborted here on
+        // VK_ERROR_OUT_OF_DEVICE_MEMORY (RADV needs memory at submit time, e.g. a bigger scratch or
+        // preamble buffer). A failed vkQueueSubmit leaves the command buffers and semaphores as
+        // they were, so the same submission can simply be tried again once memory comes back:
+        // free the app heap's idle ends and flag a texture-guard emergency (both safe off the GPU
+        // thread), wait 100 ms, retry, for up to 3 s. submit_mutex stays held, so nothing (a
+        // present waiting on this submission's semaphore) can get in between. Then as before.
+        if ((submit_result == VK_ERROR_OUT_OF_DEVICE_MEMORY || submit_result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
+            VideoCommon::PS4Mem::GetFlags().submit_oom_wait) {
+            const u64 start_ms = VideoCommon::PS4Mem::NowMs();
+            int tries = 0;
+            while ((submit_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                    submit_result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
+                   VideoCommon::PS4Mem::NowMs() - start_ms < 3000) {
+                ++tries;
+                // Not RelieveGpuMemoryPressure: its VMA statistics are not safe off the GPU thread
+                // (the allocator is externally synchronised). Only the thread-safe parts here.
+                VideoCommon::PS4Mem::oom_emergency_until.store(VideoCommon::PS4Mem::NowMs() + 5000,
+                                                               std::memory_order_relaxed);
+                if (ps4_heap_trim && (tries == 1 || tries % 10 == 0)) {
+                    ps4_heap_trim(1);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                submit_result = master_semaphore->SubmitQueue(cmdbuf, upload_cmdbuf, signal_semaphore,
+                                                              wait_semaphore, signal_value);
+            }
+            static std::atomic<int> lines{0};
+            if (lines.fetch_add(1, std::memory_order_relaxed) < 16) {
+                VideoCommon::PS4Mem::Trace("gpumem: 1.1.0 submit-oom-wait: vkQueueSubmit was out of memory; %s after "
+                                           "%d retries in %llu ms",
+                                           submit_result == VK_SUCCESS ? "went through" : "still failing, giving up",
+                                           tries,
+                                           (unsigned long long)(VideoCommon::PS4Mem::NowMs() - start_ms));
+            }
+        }
+#endif
+        switch (const VkResult result = submit_result) {
         case VK_SUCCESS:
             // Log successful queue submission
             if (GPU::Logging::IsActive() &&

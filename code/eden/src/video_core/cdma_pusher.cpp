@@ -17,6 +17,11 @@
 #include "video_core/host1x/vic.h"
 #include "video_core/memory_manager.h"
 
+#ifdef __OPENORBIS__
+// externals/ps4sup/sampler.cpp (1.1.0): an exiting thread leaves the profiler's thread list.
+extern "C" __attribute__((weak)) void ps4_sampler_unregister_thread();
+#endif
+
 namespace Tegra {
 
 CDmaPusher::CDmaPusher(Host1x::Host1x& host1x_, s32 id)
@@ -30,6 +35,22 @@ CDmaPusher::CDmaPusher(Host1x::Host1x& host1x_, s32 id)
         u32 method_offset{};
         u32 mask{};
         bool incrementing{};
+        // 1.1.0 (agent AI, measurement only): name the thread once the command stream says which
+        // engine it feeds, so the PS4 profiler can see it. Nvdec and Vic pass the channel id here,
+        // not the class, so the first SetClass to NVDEC or VIC decides.
+        bool named = false;
+#ifdef __OPENORBIS__
+        // Host1x threads come and go with the game's video channels: a named one must leave the
+        // sampler's list before it exits (it must never signal an exited thread).
+        struct Unregister {
+            const bool& named;
+            ~Unregister() {
+                if (named && ps4_sampler_unregister_thread) {
+                    ps4_sampler_unregister_thread();
+                }
+            }
+        } unregister{named};
+#endif
         while (!stop_token.stop_requested()) {
             {
                 std::unique_lock l{command_mutex};
@@ -64,6 +85,11 @@ CDmaPusher::CDmaPusher(Host1x::Host1x& host1x_, s32 id)
                     mask = value.value & 0x3f;
                     method_offset = value.method_offset;
                     current_class = ChClassId((value.value >> 6) & 0x3ff);
+                    if (!named && (current_class == ChClassId::NvDec || current_class == ChClassId::GraphicsVic)) {
+                        named = true;
+                        Common::SetCurrentThreadName(current_class == ChClassId::NvDec ? "Host1x_NVDEC"
+                                                                                       : "Host1x_VIC");
+                    }
                     break;
                 }
                 case ChSubmissionMode::Incrementing:

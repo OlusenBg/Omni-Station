@@ -63,15 +63,8 @@ static_assert(PP_EXPAND(PP_NARGS(u8, u16, u32)) == 3);
 
 }  // namespace OpcodeInfo
 
-/// @brief Get return type of an opcode
-Type GetTypeOf(Opcode op) noexcept {
-    return OpcodeInfo::opcode_info[size_t(op)].type;
-}
-
-/// @brief Get the number of arguments an opcode accepts
-size_t GetNumArgsOf(Opcode op) noexcept {
-    return OpcodeInfo::opcode_info[size_t(op)].arg_types.size();
-}
+// GetTypeOf / GetNumArgsOf: inline in opcodes.h (1.1.0, agent AV). Same values as opcode_info.
+static_assert(std::size(OpcodeInfo::opcode_info) == OpcodeCount);
 
 /// @brief Get the required type of an argument of an opcode
 Type GetArgTypeOf(Opcode op, size_t arg_index) noexcept {

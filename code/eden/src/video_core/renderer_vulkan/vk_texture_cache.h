@@ -54,6 +54,12 @@ public:
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
+#ifdef __OPENORBIS__
+    /// 1.1.0 upload-oom-skip (texture_cache.h RefreshContents): UploadStagingBuffer, but false
+    /// instead of a throw when the buffer can't get GPU memory even after gpu-oom-relief.
+    bool PS4TryUploadStagingBuffer(size_t size, StagingBufferRef& out);
+#endif
+
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
@@ -361,6 +367,23 @@ public:
 
     bool ScaleDown(bool ignore = false);
 
+    /// PS4 1.1.0 dram-guard (texture_cache.h PS4Guard2): bytes of this image's own (dedicated)
+    /// VkDeviceMemory, original and rescaled copy; 0 when both sit in shared VMA blocks.
+    [[nodiscard]] u64 PS4DedicatedBytes() const noexcept {
+        return u64(original_image.DedicatedBytes()) + u64(scaled_image.DedicatedBytes());
+    }
+
+    /// PS4 1.1.0 tex-oom-skip (texture_cache/ps4_memory.h): the constructor could not get GPU memory
+    /// for the image (out of memory even after gpu-oom-relief) and left it without a VkImage. Such an
+    /// object must not be used: texture_cache.h JoinImages erases it right away.
+    [[nodiscard]] bool PS4AllocFailed() const noexcept {
+        return ps4_alloc_result != VK_SUCCESS;
+    }
+    /// Throws the allocation's error, as the constructor did before tex-oom-skip (not a sampled texture).
+    [[noreturn]] void PS4ThrowAllocFailure() const {
+        throw vk::Exception(ps4_alloc_result);
+    }
+
     u64 allocation_tick;
 
     friend class BlockLinearUnswizzle3DPass;
@@ -373,6 +396,9 @@ private:
     Scheduler* scheduler{};
     TextureCacheRuntime* runtime{};
 
+    /// PS4 1.1.0 tex-oom-skip: see PS4AllocFailed(). Declared before original_image on purpose: the
+    /// constructor's MakeImageOrOom writes it while initialising original_image.
+    VkResult ps4_alloc_result = VK_SUCCESS;
     vk::Image original_image;
     vk::Image scaled_image;
 

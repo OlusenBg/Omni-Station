@@ -102,6 +102,7 @@ add_library(dynarmic STATIC
     frontend/A32/decoder/arm.inc
     frontend/A32/decoder/asimd.h
     frontend/A32/decoder/asimd.inc
+    frontend/A32/decoder/decode_table.h
     frontend/A32/decoder/thumb16.h
     frontend/A32/decoder/thumb16.inc
     frontend/A32/decoder/thumb32.h

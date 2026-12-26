@@ -1,0 +1,102 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// 1.1.0 (agent BG) Smooth frames, optical-flow-lite pass 6 of 7 (one work group of 256 threads):
+// per block, how far to trust each direction: the forward vector must come back by the backward
+// vector found where it points (and the other way round), the match must be good, and the motion
+// must stay under FG_MAX_MOTION L0 texels (32 px at 1080p). One vector + confidence per block.
+// Then the scene cut test over all blocks (a fixed-order reduction): mean best match error, share of
+// bad blocks, share of blocks with no match either way. Reference: flow_ref.py (final).
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0, rgba32f) uniform readonly image2D med_field;
+layout(binding = 1, rgba32f) uniform readonly image2D costs;
+layout(binding = 2, rgba32f) uniform writeonly image2D final_field; // vx, vy (L0 texels), confidence, 0
+layout(binding = 3, rgba32f) uniform writeonly image2D glob;        // 1x1: cut, mean error, bad share, unreliable share
+
+layout(push_constant) uniform Dims {
+    ivec4 lv;   // W0, H0, W1, H1
+    ivec4 grid; // CW, CH, RW, RH
+};
+
+const float FG_E0 = 1.0;
+const float FG_E1 = 3.0;
+const float FG_S0 = 0.03;
+const float FG_S1 = 0.10;
+const float FG_MAX_MOTION = 8.0;
+const float FG_CUT_MEAN = 0.08;
+const float FG_CUT_BLOCK = 0.10;
+const float FG_CUT_FRAC = 0.5;
+const float FG_CUT_UNREL = 0.6;
+
+shared float sum_err[256];
+shared float sum_bad[256];
+shared float sum_unrel[256];
+
+float Ramp(float x, float a, float b) {
+    return clamp(1.0 - (x - a) / (b - a), 0.0, 1.0);
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationIndex);
+    const ivec2 rdim = grid.zw;
+    const int blocks = rdim.x * rdim.y;
+    float err_acc = 0.0;
+    float bad_acc = 0.0;
+    float unrel_acc = 0.0;
+    for (int i = tid; i < blocks; i += 256) {
+        const ivec2 b = ivec2(i % rdim.x, i / rdim.x);
+        const vec4 m = imageLoad(med_field, b);
+        const vec4 c = imageLoad(costs, b);
+        const vec2 p = vec2(8 * b) + 4.0;
+        const vec2 vf = m.xy;
+        const vec2 vb = m.zw;
+        // Forward: where the H block lands in F, the backward vector should point back.
+        const ivec2 qf = clamp(ivec2(floor((p + vf) / 8.0)), ivec2(0), rdim - 1);
+        const ivec2 qb = clamp(ivec2(floor((p + vb) / 8.0)), ivec2(0), rdim - 1);
+        const float ef = length(vf + imageLoad(med_field, qf).zw);
+        const float eb = length(vb + imageLoad(med_field, qb).xy);
+        const float rf = Ramp(ef, FG_E0, FG_E1) * Ramp(c.x, FG_S0, FG_S1);
+        const float rb = Ramp(eb, FG_E0, FG_E1) * Ramp(c.y, FG_S0, FG_S1);
+        const float cf = length(vf) > FG_MAX_MOTION ? 0.0 : rf;
+        const float cb = length(vb) > FG_MAX_MOTION ? 0.0 : rb;
+        vec2 v = vec2(0.0);
+        float conf = 0.0;
+        if (cf + cb > 1e-4) {
+            conf = max(cf, cb);
+            if (length(vf + vb) <= FG_E1) {
+                v = (cf * vf - cb * vb) / (cf + cb);
+            } else {
+                v = cf >= cb ? vf : -vb;
+            }
+        }
+        imageStore(final_field, b, vec4(v, conf, 0.0));
+        const float best = min(c.x, c.y);
+        err_acc += best;
+        bad_acc += best > FG_CUT_BLOCK ? 1.0 : 0.0;
+        unrel_acc += max(rf, rb) < 0.05 ? 1.0 : 0.0;
+    }
+    sum_err[tid] = err_acc;
+    sum_bad[tid] = bad_acc;
+    sum_unrel[tid] = unrel_acc;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sum_err[tid] += sum_err[tid + s];
+            sum_bad[tid] += sum_bad[tid + s];
+            sum_unrel[tid] += sum_unrel[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        const float n = float(blocks);
+        const float mean = sum_err[0] / n;
+        const float bad = sum_bad[0] / n;
+        const float unrel = sum_unrel[0] / n;
+        const bool cut = mean > FG_CUT_MEAN || bad > FG_CUT_FRAC || unrel > FG_CUT_UNREL;
+        imageStore(glob, ivec2(0), vec4(cut ? 1.0 : 0.0, mean, bad, unrel));
+    }
+}

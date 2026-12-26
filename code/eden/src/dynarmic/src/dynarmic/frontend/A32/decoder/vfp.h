@@ -9,6 +9,8 @@
 #pragma once
 
 #include <algorithm>
+#include <iterator>
+#include <array>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -17,14 +19,46 @@
 
 #include "dynarmic/frontend/decoder/decoder_detail.h"
 #include "dynarmic/frontend/decoder/matcher.h"
+#include "dynarmic/frontend/A32/decoder/decode_table.h"
 
 namespace Dynarmic::A32 {
 
 template<typename Visitor>
 using VFPMatcher = Decoder::Matcher<Visitor, u32>;
 
+// 1.1.0 (agent AZ) jit-a32-decode-table: the patterns of vfp.inc as constants, their handlers and
+// the bucket table (decode_table.h). Same order as the .inc, so the first match is the old one.
+template<typename V>
+struct DecodeVFPTable {
+    static constexpr std::array entries = {
+#define INST(fn, name, bitstring) DecodeTable::MakeEntry<u32>(DYNARMIC_DECODER_GET_MATCHER(VFPMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring))),
+#include "./vfp.inc"
+#undef INST
+    };
+    using Handler = bool (*)(V&, u32);
+    static constexpr Handler handlers[] = {
+#define INST(fn, name, bitstring) [](V& visitor, u32 instruction) -> bool { return DYNARMIC_DECODER_GET_MATCHER_FUNCTION(VFPMatcher, fn, name, Decoder::detail::StringToArray<32>(bitstring)); },
+#include "./vfp.inc"
+#undef INST
+    };
+    static_assert(std::size(handlers) == entries.size());
+    static const DecodeTable::Table<u32, DecodeTable::VFPIndex::kBuckets>& Get() {
+        static const auto table = DecodeTable::Build<DecodeTable::VFPIndex>(entries);
+        return table;
+    }
+    static int Find(u32 instruction) {
+        return DecodeTable::Find<true, DecodeTable::VFPIndex>(Get(), entries, instruction);
+    }
+};
+
 template<typename V, typename ReturnType>
 static std::optional<ReturnType> DecodeVFP(V& visitor, u32 instruction) {
+    if (DecodeTable::On()) {
+        const int id = DecodeVFPTable<V>::Find(instruction);
+        if (id < 0)
+            return std::nullopt;
+        return DecodeVFPTable<V>::handlers[id](visitor, instruction);
+    }
     bool const i_uncond = (instruction & 0xF0000000) == 0xF0000000;
 #define INST(fn, name, bitstring) \
     do { \

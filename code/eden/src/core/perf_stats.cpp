@@ -19,6 +19,12 @@
 #include "common/settings.h"
 #include "core/perf_stats.h"
 
+#ifdef __OPENORBIS__
+// 1.1.0 (agent AG): each game frame's time for the profiler's frame times (externals/ps4sup/sampler.cpp;
+// returns at once while the profiler is off).
+extern "C" __attribute__((weak)) void ps4_profile_frame();
+#endif
+
 using namespace std::chrono_literals;
 using DoubleSecs = std::chrono::duration<double, std::chrono::seconds::period>;
 using std::chrono::duration_cast;
@@ -85,6 +91,10 @@ void PerfStats::EndSystemFrame() {
 
 void PerfStats::EndGameFrame() {
     game_frames.fetch_add(1, std::memory_order_relaxed);
+#ifdef __OPENORBIS__
+    if (ps4_profile_frame)
+        ps4_profile_frame();
+#endif
 }
 
 double PerfStats::GetMeanFrametime() const {

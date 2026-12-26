@@ -21,6 +21,7 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/common_types.h"
+#include "common/ps4_fast_lock.h"
 #include "common/div_ceil.h"
 #include "common/literals.h"
 #include "common/lru_cache.h"
@@ -340,7 +341,7 @@ public:
         } while (channel_state->has_deleted_buffers);
     }
 
-    std::recursive_mutex mutex;
+    Common::PS4FastRecursiveMutex mutex; // 1.1.0 gpu-fast-lock (std::recursive_mutex with gpu-fast-lock-off)
     Runtime& runtime;
     bool any_buffer_uploaded = false;
 

@@ -50,6 +50,12 @@ enum StatEvent : int {
     SiteTooShort = 6,   // ... left alone: its instruction is shorter than a jmp rel32
     XcoreDropped = 7,   // a block dropped from this core because another core marked it (jit-xcore)
     Invalidated = 8,    // a fault that really invalidated a block (the rest only took the slow path)
+    // 1.1.0 (agent AU):
+    StaleKept = 9,        // jit-stale-fault (shared cache): a fault in an old copy left the current copy alone
+    FaultRedispatch = 10, // jit-stale-fault (shared cache): the faulting core's dispatch entry + RSB cleared
+    BaseMarked = 11,      // jit-base-mark: an unmappable-page fault marked every access off the same base
+    SpFault = 12,         // an unmappable-page fault at an access whose address is SP + imm (jit-sp-pagetable)
+    SpPageTableActivated = 13, // jit-sp-pagetable switched on (once per process)
 };
 
 inline void Stat(StatEvent event) {
@@ -156,13 +162,41 @@ struct SiteKeyHash {
 inline std::unordered_set<SiteKey, SiteKeyHash> sites;
 inline std::unordered_map<Key, unsigned, KeyHash> site_counts;
 
+// 1.1.0 (agent AU) jit-base-mark (default ON; /data/switch-emu/jit-base-mark-off): a fault on a guest
+// page the fastmem view can never map (kind 4: its 16 KiB host page is misaligned or partly mapped -
+// in TotK mostly thread stacks, svcMapMemory aliases) also marks the block's other accesses whose
+// address is the same IR value plus an immediate (the same "base": SP for a whole function prologue,
+// or one object's fields). They hit the same page, so per-site marking faulted (and recompiled the
+// block) once per access, up to site_escalation times. SiteKey.site holds the base value's IR name
+// (stable across translations, like the site's). A base mark counts as one site for escalation.
+// Marking more accesses only moves them to the page-table path: always correct.
+inline std::unordered_set<SiteKey, SiteKeyHash> bases;
+
+/// 1.1.0 (agent AV) jit-mark-cache: a block's mark state with one lock. `sites`: any site or base
+/// mark exists for the block. Every insert into `sites` / `bases` (MarkSite, MarkBase, nothing else)
+/// also increments site_counts[key] under the same lock, and nothing is ever erased, so without a
+/// site_counts entry IsMarked(key, any site, per_site, any base) == `block`.
+struct BlockMarkState {
+    bool block;
+    bool sites;
+};
+inline BlockMarkState GetBlockMarks(std::uintptr_t arena, std::uint64_t location, bool a64) {
+    std::scoped_lock lk{mutex};
+    const Key key{arena, location, a64};
+    return BlockMarkState{blocks.count(key) != 0, site_counts.count(key) != 0};
+}
+
 /// Whether this access must not use fastmem: its block, or (per-site mode) the access itself, is marked.
-inline bool IsMarked(std::uintptr_t arena, std::uint64_t location, bool a64, unsigned site, bool per_site) {
+inline bool IsMarked(std::uintptr_t arena, std::uint64_t location, bool a64, unsigned site, bool per_site, unsigned base = 0) {
     std::scoped_lock lk{mutex};
     const Key key{arena, location, a64};
     if (blocks.count(key) != 0)
         return true;
-    return per_site && sites.count(SiteKey{key, site}) != 0;
+    if (!per_site)
+        return false;
+    if (sites.count(SiteKey{key, site}) != 0)
+        return true;
+    return base != 0 && !bases.empty() && bases.count(SiteKey{key, base}) != 0;
 }
 
 inline void LogMarkLocked(const Key& key, const void* owner) {
@@ -203,10 +237,15 @@ inline bool Mark(std::uintptr_t arena, std::uint64_t location, bool a64, const v
 
 /// Per-site mode: marks one access site (escalating to the whole block at site_escalation sites).
 /// True if this call added a mark (false: the site or its block was already marked - a stale copy).
-inline bool MarkSite(std::uintptr_t arena, std::uint64_t location, bool a64, unsigned site, const void* owner = nullptr) {
+/// 1.1.0: `base` (jit-base-mark, 0 = none): a site whose base is marked counts as marked already (a
+/// fault in the copy compiled before the base mark - not a new site, no escalation step).
+inline bool MarkSite(std::uintptr_t arena, std::uint64_t location, bool a64, unsigned site, const void* owner = nullptr,
+                     unsigned base = 0) {
     std::scoped_lock lk{mutex};
     const Key key{arena, location, a64};
     if (blocks.count(key) != 0)
+        return false;
+    if (base != 0 && !bases.empty() && bases.count(SiteKey{key, base}) != 0)
         return false;
     if (!sites.insert(SiteKey{key, site}).second)
         return false;
@@ -214,6 +253,69 @@ inline bool MarkSite(std::uintptr_t arena, std::uint64_t location, bool a64, uns
         blocks.insert(key);
     LogMarkLocked(key, owner); // other cores drop their copies of the block (jit-xcore)
     return true;
+}
+
+/// 1.1.0 jit-base-mark: marks every access of the block whose address is base value `base` + imm.
+/// True if this call added a mark (false: already marked, or the whole block is).
+inline bool MarkBase(std::uintptr_t arena, std::uint64_t location, bool a64, unsigned base, const void* owner = nullptr) {
+    std::scoped_lock lk{mutex};
+    const Key key{arena, location, a64};
+    if (base == 0 || blocks.count(key) != 0)
+        return false;
+    if (!bases.insert(SiteKey{key, base}).second)
+        return false;
+    if (++site_counts[key] >= site_escalation)
+        blocks.insert(key);
+    LogMarkLocked(key, owner);
+    return true;
+}
+
+/// 1.1.0 (agent AU) jit-sp-pagetable (default ON; /data/switch-emu/jit-sp-pagetable-off): TotK's
+/// faults are ~80% guest stack accesses (svcMapMemory stack aliases, 4 KiB-placed, so their 16 KiB host
+/// blocks can't be mapped). Each new block faults on them ~3 times (the marking fault, then the rest
+/// of that run and other cores' runs of the old copy) - ~630k faults in a 400 s outdoor load. After
+/// sp_fault_threshold such faults in the process (a game whose stacks really are unmappable; Dread
+/// has ~22k faults of all kinds in a whole session), every A64 access at SP + imm compiled from then
+/// on takes the page-table path from the start (always correct; jit-ldp-walk pairs stp/ldp walks).
+inline constexpr unsigned sp_fault_threshold = 32768;
+inline std::atomic<unsigned> sp_faults{0};
+inline std::atomic<bool> sp_pagetable_active{false};
+inline unsigned SpFaultThreshold() {
+#ifdef __OPENORBIS__
+    return sp_fault_threshold;
+#else
+    static const unsigned t = std::getenv("EDEN_JIT_SP_FAULT_THRESHOLD")
+                                  ? static_cast<unsigned>(std::strtoul(std::getenv("EDEN_JIT_SP_FAULT_THRESHOLD"), nullptr, 10))
+                                  : sp_fault_threshold;  // host tests
+    return t;
+#endif
+}
+/// True if this fault switched it on.
+inline bool NoteSpFault() {
+    if (sp_faults.fetch_add(1, std::memory_order_relaxed) + 1 != SpFaultThreshold())
+        return false;
+    sp_pagetable_active.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+/// 1.1.0 (agent AU) flags, read once per process.
+inline bool SpPageTableOn() {
+    static const bool on = !Flag("jit-sp-pagetable-off");
+    return on;
+}
+/// jit-base-mark (see `bases`).
+inline bool BaseMarkOn() {
+    static const bool on = !Flag("jit-base-mark-off");
+    return on;
+}
+/// jit-stale-fault (shared cache only): a fault in an old copy of a block whose site was already
+/// marked no longer throws away the current copy (which was compiled after the mark), and every
+/// fault clears the faulting core's fast dispatch entry for the block and its RSB, so the core's
+/// next dispatch goes through the lookup (which drains the invalidation log) instead of jumping
+/// straight back into the old copy and faulting again. /data/switch-emu/jit-stale-fault-off: as before.
+inline bool StaleFaultFixOn() {
+    static const bool on = !Flag("jit-stale-fault-off");
+    return on;
 }
 
 }  // namespace Dynarmic::Backend::X64::PS4Fastmem

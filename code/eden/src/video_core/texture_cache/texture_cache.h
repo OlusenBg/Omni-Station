@@ -123,7 +123,23 @@ TextureCache<P>::TextureCache(Runtime& runtime_, Tegra::MaxwellDeviceMemoryManag
         swizzle_chunk_size = 0;
         swizzle_slices_per_batch = 0;
     }
+#ifdef __OPENORBIS__
+    // 1.1.0 alloc-guard / oom-drain (texture_cache/ps4_memory.h): the allocation path's last resort
+    // asks this cache to wait for the GPU and destroy what is only waiting for it.
+    PS4Mem::drain_ctx = this;
+    PS4Mem::drain_fn = [](void* ctx) { static_cast<TextureCache<P>*>(ctx)->PS4DrainDeferred(); };
+#endif
 }
+
+#ifdef __OPENORBIS__
+template <class P>
+TextureCache<P>::~TextureCache() {
+    if (PS4Mem::drain_ctx == this) {
+        PS4Mem::drain_fn = nullptr;
+        PS4Mem::drain_ctx = nullptr;
+    }
+}
+#endif
 
 template <class P>
 void TextureCache<P>::RunGarbageCollector() {
@@ -151,11 +167,16 @@ void TextureCache<P>::RunGarbageCollector() {
             return false;
         }
         if (must_download) {
+#ifdef __OPENORBIS__
+            if (!PS4SplitDownload(image)) // 1.1.0 staging-split: over 8 MiB in chunks
+#endif
+            {
             auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
             const auto copies = FixSmallVectorADL(FullDownloadCopies(image.info));
             image.DownloadMemory(map, copies);
             runtime.Finish();
             SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, map.mapped_span, swizzle_data_buffer);
+            }
         }
         if (True(image.flags & ImageFlagBits::Tracked)) {
             UntrackImage(image, image_id);
@@ -325,6 +346,18 @@ s64 TextureCache<P>::PS4EvictableTick(u64 min_frames, u64 min_ms) const {
     return s64(tick - 1);
 }
 
+/// 1.1.0 dram-guard: bytes of the image's own VkDeviceMemory (Vulkan: VMA dedicated allocations;
+/// freeing the image gives them back to direct memory), 0 for backends that don't say.
+template <class ImageT>
+u64 PS4ImageDedicatedBytes(const ImageT& image) {
+    if constexpr (requires { image.PS4DedicatedBytes(); }) {
+        return u64(image.PS4DedicatedBytes());
+    } else {
+        (void)image;
+        return 0;
+    }
+}
+
 /// 0.4.0 mem-guard2 (texture_cache/ps4_memory.h): between draws (every >= 50 ms, like the 0.3.0
 /// guard). "Available" is what new textures can still get: the largest free block of direct
 /// memory plus the slack inside VMA's blocks. An eviction raises the slack, so after one run the
@@ -337,6 +370,12 @@ s64 TextureCache<P>::PS4EvictableTick(u64 min_frames, u64 min_ms) const {
 ///  - counts victims that come back within 30 s; when more than half of the evicted bytes came
 ///    back, the protection age doubles (up to 8x), below a tenth it halves again;
 ///  - emergency (largest free block under 64 MiB): textures older than 10 frames may go too.
+///  - 1.1.0 dram-guard (ps4_memory.h; off: dram-guard-off): DRAM pressure (largest free block under
+///    kDramGuardTrigger, or a DRAM commit failed in the last 5 s, which is also an emergency):
+///    "available" is the largest free block alone - emulated DRAM commits 2 MiB chunks of direct
+///    memory and can't use VMA slack (TotK's movie: 741 MiB slack, want 0, out of memory). Images
+///    with their own VkDeviceMemory go first, then the usual order; the next run frees VMA's empty
+///    blocks. Runs >= 2 s apart outside emergencies, backing off to 16 s while they don't help.
 template <class P>
 void TextureCache<P>::PS4Guard2(u64 now) {
     const PS4Mem::Flags& flags = PS4Mem::GetFlags();
@@ -345,8 +384,48 @@ void TextureCache<P>::PS4Guard2(u64 now) {
     const u64 largest = ps4_direct_memory_free(); // cached for up to 500 ms
     const PS4Mem::VmaInfo vma = PS4Mem::GetVmaInfo();
     const u64 available = largest + vma.Slack();
+    // 1.1.0 dram-guard: DRAM pressure; a failed DRAM commit (a thread may be waiting for us in
+    // dram-commit-wait) is an emergency.
+    const bool commit_failing = flags.dram_guard && PS4Mem::DramCommitFailing(now);
+    const bool dram = flags.dram_guard && (largest < PS4Mem::kDramGuardTrigger || commit_failing);
     // 0.8.2 gpu-oom-relief: also for 5 s after a GPU allocation failed (PS4Mem::RelieveGpuMemoryPressure).
-    const bool emergency = largest < 64_MiB || PS4Mem::OomEmergency(now);
+    const bool emergency = largest < 64_MiB || PS4Mem::OomEmergency(now) || commit_failing;
+    static u64 dram_interval = 2000;     // ms between DRAM-pressure runs outside emergencies (2 -> 16 s)
+    static u64 dram_last_largest = 0;    // largest free block at the last DRAM-pressure run (0 = none)
+    static bool dram_trim_pending = false; // the last run evicted: free empty VMA blocks at the next
+    static u64 dram_trim_tick = 0, dram_trim_ms = 0, dram_last_trim = 0;
+    static u64 dram_log_last = 0, dram_runs = 0, dram_ded_count = 0, dram_ded_bytes = 0, dram_other_count = 0,
+               dram_other_bytes = 0;
+    if (!dram) {
+        dram_trim_pending = false;
+        dram_last_largest = 0;
+        dram_interval = 2000;
+    } else if ((dram_trim_pending && (frame_tick >= dram_trim_tick + 8 || now - dram_trim_ms >= 5000)) ||
+               (commit_failing && now - dram_last_trim >= 1000)) {
+        // Deleted images reach VMA a few frames after the eviction (the destruction ring); VMA
+        // frees an emptied block itself except one spare per memory type. This frees the spares,
+        // the way gpu-oom-relief does (vk_staging_buffer_pool.cpp PS4TrimEmptyVmaBlocks), and only
+        // under DRAM pressure (vma-trim, which does it routinely, stays opt-in).
+        dram_trim_pending = false;
+        dram_last_trim = now;
+        if (PS4Mem::vma_trim && PS4Mem::vma_allocator) {
+            const PS4Mem::DirectMemoryFreeInfo before = PS4Mem::DirectMemoryFreeWalk();
+            PS4Mem::VmaTrimResult vr;
+            PS4Mem::vma_trim(PS4Mem::vma_allocator, &vr);
+            if (PS4Mem::release_free_staging) {
+                PS4Mem::release_free_staging(PS4Mem::release_free_staging_pool);
+            }
+            if (vr.blocks_freed != 0) {
+                const PS4Mem::DirectMemoryFreeInfo after = PS4Mem::DirectMemoryFreeWalk();
+                PS4Mem::Trace("memory guard2: 1.1.0 dram-guard: freed %llu empty VMA blocks, %llu MiB (given back "
+                              "once the GPU is done); direct memory free %llu -> %llu MiB, largest free block "
+                              "%llu -> %llu MiB",
+                              (unsigned long long)vr.blocks_freed, (unsigned long long)(vr.bytes_freed >> 20),
+                              (unsigned long long)(before.total >> 20), (unsigned long long)(after.total >> 20),
+                              (unsigned long long)(before.largest >> 20), (unsigned long long)(after.largest >> 20));
+            }
+        }
+    }
     const auto log_line = [&](const char* what) {
         PS4Mem::Trace("memory guard2: %s; available %llu MiB (largest free block %llu + VMA slack %llu; trigger %llu, "
                       "target %llu): %llu runs evicted %llu textures ~%llu MiB (largest %llu MiB format %llu; only "
@@ -371,7 +450,7 @@ void TextureCache<P>::PS4Guard2(u64 now) {
         g.guard_youngest_ms = ~u64{0};
         g.guard_reloads = g.guard_reload_bytes = 0;
     };
-    if (available >= flags.guard2_trigger && !emergency) {
+    if (available >= flags.guard2_trigger && !emergency && !dram) {
         // Idle. Report what happened since the last line (reloads keep being counted for 30 s).
         if (g.guard_runs != 0 && now - last_log >= 10000) {
             log_line("idle");
@@ -379,8 +458,20 @@ void TextureCache<P>::PS4Guard2(u64 now) {
         return;
     }
     const bool frames_passed = frame_tick >= last_run_tick + 8;
-    if (last_run != 0 && (now - last_run < (emergency ? 500u : 2000u) || (!frames_passed && now - last_run < 5000))) {
+    const u64 min_gap = emergency ? 500 : (dram ? dram_interval : 2000);
+    if (last_run != 0 && (now - last_run < min_gap || (!frames_passed && now - last_run < 5000))) {
         return;
+    }
+    if (dram) {
+        // 1.1.0 dram-guard back-off: keep 2 s while the runs help (largest free block up 16 MiB)
+        // or memory keeps falling (another 32 MiB down); otherwise double, up to 16 s.
+        if (emergency || dram_last_largest == 0 || largest + 32_MiB <= dram_last_largest ||
+            largest >= dram_last_largest + 16_MiB) {
+            dram_interval = 2000;
+        } else {
+            dram_interval = (std::min<u64>)(dram_interval * 2, 16000);
+        }
+        dram_last_largest = largest;
     }
     // The reload ratio of the guard's own victims sets how long textures are protected.
     if (g.ratio_evicted_bytes >= 32_MiB) {
@@ -396,7 +487,9 @@ void TextureCache<P>::PS4Guard2(u64 now) {
     g.guard_runs += 1;
     PS4Mem::counters.guard_runs += 1;
 
-    const u64 want = flags.guard2_target > available ? flags.guard2_target - available : 0;
+    // 1.1.0 dram-guard: under DRAM pressure only the largest free block counts (see above).
+    const u64 basis = dram ? largest : available;
+    const u64 want = flags.guard2_target > basis ? flags.guard2_target - basis : 0;
     const u64 min_frames = emergency ? 10 : flags.guard2_min_frames * g.protect_scale;
     const u64 min_ms = emergency ? 0 : flags.guard2_min_ms * g.protect_scale;
     const s64 evictable = PS4EvictableTick(min_frames, min_ms);
@@ -408,10 +501,10 @@ void TextureCache<P>::PS4Guard2(u64 now) {
         g.guard_youngest_ms = (std::min)(g.guard_youngest_ms, cut_age);
         g.guard_oldest_ms = (std::max)(g.guard_oldest_ms, cut_age);
         g.in_guard = true;
-        for (const bool costly_pass : {false, true}) {
-            if (freed >= want) {
-                break;
-            }
+        u64 ded_count = 0, ded_bytes = 0, other_count = 0, other_bytes = 0;
+        // dedicated_pass (1.1.0 dram-guard, DRAM pressure only): images with their own VkDeviceMemory,
+        // whatever their reload cost; then the two usual passes (cheap to reload first).
+        const auto evict_pass = [&](bool costly_pass, bool dedicated_pass) {
             lru_cache.ForEachItemBelow(u64(evictable), [&](ImageId image_id) {
                 if (freed >= want) {
                     return true;
@@ -420,11 +513,12 @@ void TextureCache<P>::PS4Guard2(u64 now) {
                 if (True(image.flags & ImageFlagBits::IsDecoding)) {
                     return false;
                 }
-                if (True(image.flags & ImageFlagBits::CostlyLoad) != costly_pass) {
+                const u64 dedicated = dedicated_pass ? PS4ImageDedicatedBytes(image) : 0;
+                if (dedicated_pass ? dedicated == 0 : True(image.flags & ImageFlagBits::CostlyLoad) != costly_pass) {
                     return false;
                 }
                 if (IsDownloadable(image) && False(image.flags & ImageFlagBits::BadOverlap)) {
-                    if (!costly_pass) {
+                    if (!costly_pass && !dedicated_pass) {
                         g.guard_skipped_download += 1;
                     }
                     return false;
@@ -433,6 +527,14 @@ void TextureCache<P>::PS4Guard2(u64 now) {
                 if ((IsPixelFormatASTC(image.info.format) && True(image.flags & ImageFlagBits::AcceleratedUpload)) ||
                     True(image.flags & ImageFlagBits::Converted)) {
                     bytes = TranscodedAstcSize(bytes, image.info.format);
+                }
+                if (dedicated_pass) {
+                    bytes = dedicated; // what really goes back to direct memory
+                    ++ded_count;
+                    ded_bytes += bytes;
+                } else {
+                    ++other_count;
+                    other_bytes += bytes;
                 }
                 if (bytes > g.guard_largest_bytes) {
                     g.guard_largest_bytes = bytes;
@@ -447,6 +549,26 @@ void TextureCache<P>::PS4Guard2(u64 now) {
                 freed += bytes;
                 return false;
             });
+        };
+        if (dram && want > 0) {
+            evict_pass(false, true);
+        }
+        for (const bool costly_pass : {false, true}) {
+            if (freed >= want) {
+                break;
+            }
+            evict_pass(costly_pass, false);
+        }
+        if (dram) {
+            dram_ded_count += ded_count;
+            dram_ded_bytes += ded_bytes;
+            dram_other_count += other_count;
+            dram_other_bytes += other_bytes;
+            if (ded_count + other_count != 0) {
+                dram_trim_pending = true;
+                dram_trim_tick = frame_tick;
+                dram_trim_ms = now;
+            }
         }
         g.in_guard = false;
     }
@@ -458,8 +580,206 @@ void TextureCache<P>::PS4Guard2(u64 now) {
     if (freed == 0) {
         g.guard_nothing += 1;
     }
+    if (dram) {
+        // 1.1.0 dram-guard: one line at most every 2 s (a boot-trace line costs ~25 ms here).
+        ++dram_runs;
+        if ((dram_ded_count + dram_other_count != 0 || commit_failing) &&
+            (dram_log_last == 0 || now - dram_log_last >= 2000)) {
+            PS4Mem::Trace("memory guard2: 1.1.0 dram-guard %s: largest free block %llu MiB (trigger %llu, target "
+                          "%llu; VMA slack %llu MiB not counted), wanted %llu MiB; %llu runs since the last line "
+                          "evicted %llu dedicated images %llu MiB (direct memory back once the GPU is done) and "
+                          "%llu other textures ~%llu MiB (VMA slack until a block empties); next run in >= %llu ms",
+                          commit_failing ? "(a DRAM commit failed)" : (largest < 64_MiB ? "EMERGENCY" : "low"),
+                          (unsigned long long)(largest >> 20), (unsigned long long)(PS4Mem::kDramGuardTrigger >> 20),
+                          (unsigned long long)(flags.guard2_target >> 20), (unsigned long long)(vma.Slack() >> 20),
+                          (unsigned long long)(want >> 20), (unsigned long long)dram_runs,
+                          (unsigned long long)dram_ded_count, (unsigned long long)(dram_ded_bytes >> 20),
+                          (unsigned long long)dram_other_count, (unsigned long long)(dram_other_bytes >> 20),
+                          (unsigned long long)(emergency ? 500 : dram_interval));
+            dram_log_last = now;
+            dram_runs = dram_ded_count = dram_ded_bytes = dram_other_count = dram_other_bytes = 0;
+        }
+    }
     if (last_log == 0 || now - last_log >= 10000) {
-        log_line(emergency ? "EMERGENCY (largest free block < 64 MiB or a GPU allocation failed)" : "fired");
+        log_line(emergency ? "EMERGENCY (largest free block < 64 MiB, a GPU allocation or a DRAM commit failed)"
+                           : (dram ? "DRAM pressure" : "fired"));
+    }
+}
+
+/// 1.1.0 alloc-guard (texture_cache/ps4_memory.h): the GPU's own allocations flagged memory pressure
+/// (PS4Mem::NoteGpuAlloc). Called at the start of a draw / dispatch, before views are gathered.
+template <class P>
+void TextureCache<P>::PS4AllocPressurePoint() {
+    if (PS4Mem::alloc_pressure.pending.load(std::memory_order_relaxed) != 0) {
+        PS4AllocGuardRun();
+    }
+}
+
+/// 1.1.0 alloc-guard / oom-drain: wait for the GPU, then destroy what the destruction rings hold (all
+/// of it is out of every cache already, and after Finish no submitted command uses it), and free idle
+/// staging buffers and VMA's spare empty blocks. GPU thread only. Safe inside an operation: staging
+/// buffers handed out in the context Finish submitted are re-stamped to the new one first, so they are
+/// neither freed nor handed out twice before their copies run.
+template <class P>
+void TextureCache<P>::PS4DrainDeferred() {
+    if (PS4Mem::oom_drain_busy) {
+        return; // called from inside a drain (its Finish allocated and failed)
+    }
+    const PS4Mem::DrainBusyScope busy;
+    void* const pool = PS4Mem::release_free_staging_pool;
+    const u64 old_tick = (PS4Mem::scheduler_tick && pool) ? PS4Mem::scheduler_tick(pool) : 0;
+    runtime.Finish();
+    if (PS4Mem::staging_restamp && pool) {
+        PS4Mem::staging_restamp(pool, old_tick);
+    }
+    for (size_t i = 0; i < TICKS_TO_DESTROY; ++i) {
+        sentenced_framebuffers.Tick();
+        sentenced_image_view.Tick();
+        sentenced_images.Tick();
+    }
+    if (PS4Mem::release_free_staging && pool) {
+        PS4Mem::release_free_staging(pool);
+    }
+    if (PS4Mem::vma_trim && PS4Mem::vma_allocator) {
+        PS4Mem::VmaTrimResult vr;
+        PS4Mem::vma_trim(PS4Mem::vma_allocator, &vr);
+    }
+}
+
+/// 1.1.0 alloc-guard run: evict old textures toward trigger + 192 MiB (at most 128 MiB a run; the
+/// largest free block plus VMA slack counts, as both hold new GPU allocations), with mem-guard2's
+/// protection (never textures used in the last N frames / T ms; emergency: N/2 frames, T/4 ms),
+/// images with their own VkDeviceMemory first, never one needing a download. Then, if anything is
+/// pending (evictions, idle staging), drain at once instead of waiting 8 frames.
+template <class P>
+void TextureCache<P>::PS4AllocGuardRun() {
+    auto& a = PS4Mem::alloc_pressure;
+    const int level = a.pending.exchange(0, std::memory_order_relaxed);
+    const PS4Mem::Flags& flags = PS4Mem::GetFlags();
+    if (level == 0 || !flags.alloc_guard) {
+        return;
+    }
+    auto& g = PS4Mem::guard2;
+    const u64 now = PS4Mem::NowMs();
+    const u64 largest = PS4Mem::DirectMemoryFreeNow();
+    const u64 trigger = PS4Mem::AllocGuardTrigger(now);
+    const bool emergency = largest < 64_MiB || PS4Mem::OomEmergency(now);
+    if (largest >= trigger && !emergency) {
+        return; // recovered since the allocation path flagged it
+    }
+    const PS4Mem::VmaInfo vma = PS4Mem::GetVmaInfo();
+    const u64 target = trigger + 192_MiB;
+    const u64 basis = largest + vma.Slack();
+    const u64 want = (std::min<u64>)(target > basis ? target - basis : 0, 128_MiB);
+    // Emergency: half of mem-guard2's protection, at least 10 frames and 1 s (gentler than the
+    // guard's own emergency, 10 frames / 0 ms: this runs far more often, per MiB allocated).
+    const u64 normal_frames = flags.guard2_min_frames * g.protect_scale;
+    const u64 normal_ms = flags.guard2_min_ms * g.protect_scale;
+    const u64 min_frames = emergency ? (std::max<u64>)(normal_frames / 2, 10) : normal_frames;
+    const u64 min_ms = emergency ? (std::max<u64>)(normal_ms / 4, 1000) : normal_ms;
+    const s64 evictable = want > 0 ? PS4EvictableTick(min_frames, min_ms) : -1;
+    u64 freed = 0, count = 0, dedicated_bytes = 0, skipped_download = 0;
+    if (evictable >= 0) {
+        g.in_guard = true;
+        const auto evict_pass = [&](int pass) { // 0 dedicated, 1 cheap to reload, 2 costly
+            lru_cache.ForEachItemBelow(u64(evictable), [&](ImageId image_id) {
+                if (freed >= want) {
+                    return true;
+                }
+                auto& image = slot_images[image_id];
+                if (True(image.flags & ImageFlagBits::IsDecoding)) {
+                    return false;
+                }
+                const u64 dedicated = pass == 0 ? PS4ImageDedicatedBytes(image) : 0;
+                if (pass == 0 ? dedicated == 0 : True(image.flags & ImageFlagBits::CostlyLoad) != (pass == 2)) {
+                    return false;
+                }
+                if (IsDownloadable(image) && False(image.flags & ImageFlagBits::BadOverlap)) {
+                    if (pass == 1) {
+                        ++skipped_download;
+                    }
+                    return false;
+                }
+                u64 bytes = (std::max)(image.guest_size_bytes, image.unswizzled_size_bytes);
+                if ((IsPixelFormatASTC(image.info.format) && True(image.flags & ImageFlagBits::AcceleratedUpload)) ||
+                    True(image.flags & ImageFlagBits::Converted)) {
+                    bytes = TranscodedAstcSize(bytes, image.info.format);
+                }
+                if (pass == 0) {
+                    bytes = dedicated;
+                    dedicated_bytes += bytes;
+                }
+                g.NoteEvicted(image.gpu_addr, bytes, now, true);
+                if (True(image.flags & ImageFlagBits::Tracked)) {
+                    UntrackImage(image, image_id);
+                }
+                UnregisterImage(image_id);
+                DeleteImage(image_id, image.scale_tick > frame_tick + 5);
+                freed += bytes;
+                ++count;
+                return false;
+            });
+        };
+        for (int pass = 0; pass < 3 && freed < want; ++pass) {
+            evict_pass(pass);
+        }
+        g.in_guard = false;
+    }
+    const auto& c = PS4Mem::counters;
+    const u64 staging = c.staging_bytes[0] + c.staging_bytes[1] + c.staging_bytes[2] + c.staging_bytes[3];
+    // Drain when it can give something back: evictions, idle staging buffers, or an emergency (the
+    // rings may hold earlier evictions). Each drain waits for the GPU once (~ms on a loading screen).
+    const bool drain = count != 0 || staging >= 8_MiB || emergency;
+    if (drain) {
+        PS4DrainDeferred();
+    }
+    if (emergency && ps4_heap_trim) {
+        ps4_heap_trim(1);
+    }
+    const u64 after = PS4Mem::DirectMemoryFreeNow();
+    // MiB rate limit for the next run: another 32 MiB allocated, doubling to 256 MiB while runs give
+    // nothing back (largest free block not up by 8 MiB and nothing evicted).
+    const bool helped = count != 0 || after >= largest + 8_MiB;
+    const u64 step = a.run_step.load(std::memory_order_relaxed);
+    a.run_step.store(helped ? PS4Mem::kAllocRunStep : (std::min<u64>)(step * 2, 256_MiB), std::memory_order_relaxed);
+    a.since_run.store(0, std::memory_order_relaxed);
+    a.last_run_largest.store((std::max<u64>)(after, 1), std::memory_order_relaxed);
+    PS4Mem::counters.guard_runs += 1;
+    PS4Mem::counters.guard_freed += freed;
+    // One line at most every 2 s (a boot-trace line costs ~25 ms here), summing the runs since.
+    static u64 log_last = 0, runs = 0, drains = 0, ev_count = 0, ev_bytes = 0, ev_ded = 0, skipped = 0, nothing = 0;
+    ++runs;
+    drains += drain ? 1 : 0;
+    ev_count += count;
+    ev_bytes += freed;
+    ev_ded += dedicated_bytes;
+    skipped += skipped_download;
+    nothing += count == 0 ? 1 : 0;
+    if (log_last == 0 || now - log_last >= 2000) {
+        u64 kc[PS4Mem::kAllocKinds], kb[PS4Mem::kAllocKinds];
+        for (int k = 0; k < PS4Mem::kAllocKinds; ++k) {
+            kc[k] = a.kind_count[k].exchange(0, std::memory_order_relaxed);
+            kb[k] = a.kind_bytes[k].exchange(0, std::memory_order_relaxed) >> 20;
+        }
+        PS4Mem::Trace("memory: 1.1.0 alloc-guard%s: largest free block %llu -> %llu MiB (trigger %llu, %llu MiB "
+                      "allocated in the last 2-4 s; VMA slack %llu); %llu runs evicted %llu textures ~%llu MiB "
+                      "(%llu MiB dedicated), %llu skipped as needing a download, %llu found nothing, %llu drains; "
+                      "next run after %llu MiB; allocated since the last line: images %llu (%llu MiB), device "
+                      "buffers %llu (%llu MiB), upload %llu (%llu MiB), other buffers %llu (%llu MiB), memory %llu "
+                      "(%llu MiB)",
+                      emergency ? " EMERGENCY" : "", (unsigned long long)(largest >> 20),
+                      (unsigned long long)(after >> 20), (unsigned long long)(trigger >> 20),
+                      (unsigned long long)(PS4Mem::RecentAllocBytes(now) >> 20), (unsigned long long)(vma.Slack() >> 20),
+                      (unsigned long long)runs, (unsigned long long)ev_count, (unsigned long long)(ev_bytes >> 20),
+                      (unsigned long long)(ev_ded >> 20), (unsigned long long)skipped, (unsigned long long)nothing,
+                      (unsigned long long)drains,
+                      (unsigned long long)(a.run_step.load(std::memory_order_relaxed) >> 20),
+                      (unsigned long long)kc[0], (unsigned long long)kb[0], (unsigned long long)kc[1],
+                      (unsigned long long)kb[1], (unsigned long long)kc[2], (unsigned long long)kb[2],
+                      (unsigned long long)kc[3], (unsigned long long)kb[3], (unsigned long long)kc[4],
+                      (unsigned long long)kb[4]);
+        log_last = now;
+        runs = drains = ev_count = ev_bytes = ev_ded = skipped = nothing = 0;
     }
 }
 
@@ -508,6 +828,44 @@ void TextureCache<P>::PS4MemoryReport() {
                   (unsigned long long)(c.staging_largest >> 20), (unsigned long long)(c.staging_exact_saved >> 20),
                   (unsigned long long)(c.stream_bytes >> 20),
                   (long long)((static_cast<long long>(bo_bytes) - static_cast<long long>(known)) / (1 << 20)));
+    // 1.1.0 staging-split / staging-burst (agent BH): what the staging path did since the last report
+    // (only when it did something).
+    {
+        auto& ss = PS4Mem::staging_split;
+        static u64 prev[14]{};
+        const u64 cur[14] = {ss.image_uploads.load(),   ss.image_downloads.load(), ss.buffer_uploads.load(),
+                             ss.buffer_downloads.load(), ss.chunks.load(),          ss.split_bytes.load(),
+                             ss.oversize.load(),         ss.fallback.load(),        ss.created[0].load(),
+                             ss.created[1].load(),       ss.created[2].load(),      ss.burst_served.load(),
+                             ss.burst_bytes.load(),      ss.burst_created.load()};
+        u64 d[14];
+        bool any = false;
+        for (int k = 0; k < 14; ++k) {
+            d[k] = cur[k] - prev[k];
+            prev[k] = cur[k];
+            any |= d[k] != 0;
+        }
+        static u64 prev_full = 0;
+        const u64 full = ss.burst_full.load();
+        const u64 d_full = full - prev_full;
+        prev_full = full;
+        const u64 largest = ss.largest_request.exchange(0, std::memory_order_relaxed);
+        if (any || d_full != 0) {
+            PS4Mem::Trace("gpumem: 1.1.0 staging since the last report: largest request %llu KiB; staging-split: texture "
+                          "uploads %llu, texture downloads %llu, buffer uploads %llu, buffer downloads %llu -> %llu "
+                          "chunks (%llu MiB), pieces still over 8 MiB %llu, over 8 MiB but not split %llu; staging "
+                          "buffers created: device local %llu, upload %llu, download %llu; staging-burst: %llu small "
+                          "uploads (%llu MiB) shared %llu live 8 MiB buffers (%llu new), %llu fell back to a buffer "
+                          "of their own",
+                          (unsigned long long)(largest >> 10), (unsigned long long)d[0], (unsigned long long)d[1],
+                          (unsigned long long)d[2], (unsigned long long)d[3], (unsigned long long)d[4],
+                          (unsigned long long)(d[5] >> 20), (unsigned long long)d[6], (unsigned long long)d[7],
+                          (unsigned long long)d[8], (unsigned long long)d[9], (unsigned long long)d[10],
+                          (unsigned long long)d[11], (unsigned long long)(d[12] >> 20),
+                          (unsigned long long)ss.burst_live.load(), (unsigned long long)d[13],
+                          (unsigned long long)d_full);
+        }
+    }
     PS4Mem::Trace("gpumem: direct memory free %llu MiB; emulated DRAM %llu MiB (guest code %llu, fastmem mapping %llu, "
                   "host code %llu); app heap main %llu/%llu MiB, overflow %llu/%llu MiB; texture GC thresholds "
                   "%llu/%llu MiB, guard runs %llu (~%llu MiB)",
@@ -525,14 +883,36 @@ void TextureCache<P>::PS4MemoryReport() {
         const PS4Mem::DirectMemoryFreeInfo dfree = PS4Mem::DirectMemoryFreeWalk();
         const PS4Mem::VmaInfo vma = PS4Mem::GetVmaInfo();
         const u64 largest = PS4Mem::DirectMemoryFree();
+        // 1.1.0 alloc-guard: what the GPU allocated since the last report, by kind (count, MiB), so
+        // a burst says what it was (TotK's outdoor load: +3300 allocations in 6 s).
+        char kinds[200] = "";
+        if (PS4Mem::GetFlags().alloc_guard) {
+            static u64 prev_count[PS4Mem::kAllocKinds]{}, prev_bytes[PS4Mem::kAllocKinds]{};
+            u64 dc[PS4Mem::kAllocKinds], db[PS4Mem::kAllocKinds];
+            for (int k = 0; k < PS4Mem::kAllocKinds; ++k) {
+                const u64 tc = PS4Mem::alloc_pressure.total_count[k].load(std::memory_order_relaxed);
+                const u64 tb = PS4Mem::alloc_pressure.total_bytes[k].load(std::memory_order_relaxed);
+                dc[k] = tc - prev_count[k];
+                db[k] = (tb - prev_bytes[k]) >> 20;
+                prev_count[k] = tc;
+                prev_bytes[k] = tb;
+            }
+            std::snprintf(kinds, sizeof(kinds),
+                          "; allocated since the last report: images %llu (%llu MiB), device buffers %llu (%llu), "
+                          "upload %llu (%llu), other buffers %llu (%llu), memory %llu (%llu)",
+                          (unsigned long long)dc[0], (unsigned long long)db[0], (unsigned long long)dc[1],
+                          (unsigned long long)db[1], (unsigned long long)dc[2], (unsigned long long)db[2],
+                          (unsigned long long)dc[3], (unsigned long long)db[3], (unsigned long long)dc[4],
+                          (unsigned long long)db[4]);
+        }
         PS4Mem::Trace("gpumem: 0.4.0: direct memory free %llu MiB in %u blocks of 2 MiB or more (largest %llu%s); VMA "
                       "%llu MiB in %llu blocks, %llu MiB used by %llu allocations, slack %llu MiB; available to "
-                      "textures (largest free + slack) %llu MiB",
+                      "textures (largest free + slack) %llu MiB%s",
                       (unsigned long long)(dfree.total >> 20), dfree.blocks, (unsigned long long)(dfree.largest >> 20),
                       dfree.complete ? "" : ", walk cut short", (unsigned long long)(vma.block_bytes >> 20),
                       (unsigned long long)vma.block_count, (unsigned long long)(vma.allocation_bytes >> 20),
                       (unsigned long long)vma.allocation_count, (unsigned long long)(vma.Slack() >> 20),
-                      (unsigned long long)((largest + vma.Slack()) >> 20));
+                      (unsigned long long)((largest + vma.Slack()) >> 20), kinds);
         auto& g = PS4Mem::guard2;
         if (PS4Mem::GetFlags().guard2) {
             PS4Mem::Trace("gpumem: 0.4.0 texture GC (mem-guard2): frames normal %llu / short %llu / critical %llu, "
@@ -568,6 +948,8 @@ template <class P>
 void TextureCache<P>::PS4LowMemoryGuard() {}
 template <class P>
 void TextureCache<P>::PS4MemoryReport() {}
+template <class P>
+void TextureCache<P>::PS4AllocPressurePoint() {}
 #endif
 
 template <class P>
@@ -1196,8 +1578,21 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
         if (IsValidEntry(*gpu_memory, descriptor)) {
             // Is new (registered view) on the texture cache side?
             const auto [pair, is_new_tc] = channel_state->image_views.try_emplace(descriptor);
-            if (is_new_tc)
+            if (is_new_tc) {
+#ifdef __OPENORBIS__
+                PS4Mem::tex_oom_skip.skipped = false;
+#endif
                 pair->second = CreateImageView(descriptor);
+#ifdef __OPENORBIS__
+                // 1.1.0 tex-oom-skip: not cached, so a later table refresh tries again (JoinImages backs off).
+                if (PS4Mem::tex_oom_skip.skipped) {
+                    PS4Mem::tex_oom_skip.skipped = false;
+                    channel_state->image_views.erase(pair);
+                    channel_state->image_view_ids.insert_or_assign(map_index, NULL_IMAGE_VIEW_ID);
+                    return NULL_IMAGE_VIEW_ID;
+                }
+#endif
+            }
             PrepareImageView(pair->second, false, false);
             channel_state->image_view_ids.insert_or_assign(map_index, pair->second);
             return pair->second;
@@ -1274,6 +1669,11 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
     });
     for (const ImageId image_id : images) {
         Image& image = slot_images[image_id];
+#ifdef __OPENORBIS__
+        if (PS4SplitDownload(image)) { // 1.1.0 staging-split: over 8 MiB in chunks
+            continue;
+        }
+#endif
         auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
         const auto copies = FixSmallVectorADL(FullDownloadCopies(image.info));
         image.DownloadMemory(map, copies);
@@ -1534,6 +1934,27 @@ void TextureCache<P>::CommitAsyncFlushes() {
             }
         }
 
+#ifdef __OPENORBIS__
+        // 1.1.0 staging-split: past 8 MiB in total, one deferred buffer per image (each its own
+        // async_buffer_id) instead of one buffer of the sum; PopAsyncFlushes reads them the same way.
+        if (any_none_dma && PS4Mem::GetFlags().staging_split && total_size_bytes > PS4Split::kChunkBytes) {
+            for (PendingDownload& download_info : download_ids) {
+                if (!download_info.is_swizzle) {
+                    continue;
+                }
+                Image& image = slot_images[download_info.object_id];
+                const size_t bytes = Common::AlignUp(image.unswizzled_size_bytes, 64);
+                auto download_map = runtime.DownloadStagingBuffer(bytes, true);
+                const auto copies = FixSmallVectorADL(FullDownloadCopies(image.info));
+                image.DownloadMemory(download_map, copies);
+                download_map.offset += bytes;
+                download_info.async_buffer_id = uncommitted_async_buffers.size();
+                uncommitted_async_buffers.emplace_back(download_map);
+            }
+            PS4Mem::staging_split.image_downloads.fetch_add(1, std::memory_order_relaxed);
+            any_none_dma = false;
+        }
+#endif
         if (any_none_dma) {
             auto download_map = runtime.DownloadStagingBuffer(total_size_bytes, true);
             for (const PendingDownload& download_info : download_ids) {
@@ -1766,6 +2187,27 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
 
     image.flags &= ~ImageFlagBits::CpuModified;
 
+#ifdef __OPENORBIS__
+    // 1.1.0 upload-oom-skip (below): while uploads of this size are in their backoff, an image that
+    // surely takes the staging path is skipped before TrackImage, so a skipped image used by every
+    // draw doesn't protect and unprotect its pages each time. (Conservative: anything that might
+    // take another path - MSAA, async decode, GPU unswizzle of 3D - goes on as usual.)
+    if constexpr (requires(Runtime& r, size_t n, decltype(r.UploadStagingBuffer(n))& out) {
+                      { r.PS4TryUploadStagingBuffer(n, out) } -> std::convertible_to<bool>;
+                  }) {
+        if (PS4Mem::GetFlags().upload_oom_skip &&
+            PS4Mem::upload_oom_skip.Waiting(PS4UploadRequestBytes(image), PS4Mem::NowMs()) &&
+            (image.info.num_samples <= 1 || runtime.CanUploadMSAA()) &&
+            False(image.flags & ImageFlagBits::AsynchronousDecode) &&
+            !(Settings::values.gpu_unswizzle_enabled.GetValue() && image.info.type == ImageType::e3D)) {
+            PS4Mem::upload_oom_skip.skips += 1;
+            image.flags |= ImageFlagBits::CpuModified; // still to upload; not tracked
+            runtime.TransitionImageLayout(image);
+            return;
+        }
+    }
+#endif
+
     TrackImage(image, image_id);
 
     if (image.info.num_samples > 1 && !runtime.CanUploadMSAA()) {
@@ -1798,6 +2240,75 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         QueueAsyncUnswizzle(image, image_id);
         return;
     }
+#ifdef __OPENORBIS__
+    // 1.1.0 upload-oom-skip (texture_cache/ps4_memory.h): no staging buffer even after gpu-oom-relief
+    // (TotK dev6's last crash: 17 MiB, largest free block 16 MiB). Skip this upload instead of aborting:
+    // the image is put back as CPU-modified and untracked (the state a CPU write leaves it in), so its
+    // next use uploads it again; meanwhile it keeps its old contents, in a valid layout.
+    if constexpr (requires(Runtime& r, size_t n, decltype(r.UploadStagingBuffer(n))& out) {
+                      { r.PS4TryUploadStagingBuffer(n, out) } -> std::convertible_to<bool>;
+                  }) {
+        if (PS4Mem::GetFlags().upload_oom_skip) {
+            const size_t bytes = MapSizeBytes(image);
+            // 1.1.0 staging-split: over 8 MiB the upload goes in chunks of at most 8 MiB; the
+            // backoff then works on the chunk size (failed_bytes: the request that failed).
+            const size_t request = PS4UploadRequestBytes(image);
+            auto& skip = PS4Mem::upload_oom_skip;
+            const u64 now = PS4Mem::NowMs();
+            bool waiting = skip.Waiting(request, now);
+            size_t failed_bytes = bytes;
+            if (!waiting) {
+                const int split = PS4SplitUpload(image, true, failed_bytes);
+                if (split == 1) {
+                    skip.NoteSuccess(request);
+                    runtime.InsertUploadMemoryBarrier();
+                    return;
+                }
+                if (split == 0) {
+                    failed_bytes = bytes;
+                    decltype(runtime.UploadStagingBuffer(bytes)) staging{};
+                    if (runtime.PS4TryUploadStagingBuffer(bytes, staging)) {
+                        skip.NoteSuccess(bytes);
+                        UploadImageContents(image, staging);
+                        runtime.InsertUploadMemoryBarrier();
+                        return;
+                    }
+                }
+            }
+            if (!waiting) {
+                skip.NoteFailure(failed_bytes, now);
+                if (skip.lines < 24) {
+                    ++skip.lines;
+                    const PS4Mem::DirectMemoryFreeInfo dfree = PS4Mem::DirectMemoryFreeWalk();
+                    PS4Mem::Trace("gpumem: 1.1.0 upload-oom-skip: no GPU memory for a %zu KiB staging buffer (texture "
+                                  "at gpu 0x%llx, format %u, %ux%ux%u, %d layers, %d levels); direct memory free %llu "
+                                  "MiB (largest %llu); upload skipped, done at a later use (%llu skipped so far); no "
+                                  "try of uploads of %llu KiB or more for %llu ms",
+                                  failed_bytes >> 10, (unsigned long long)image.gpu_addr, unsigned(image.info.format),
+                                  image.info.size.width, image.info.size.height, image.info.size.depth,
+                                  int(image.info.resources.layers), int(image.info.resources.levels),
+                                  (unsigned long long)(dfree.total >> 20), (unsigned long long)(dfree.largest >> 20),
+                                  (unsigned long long)skip.skips, (unsigned long long)(skip.min_failed >> 10),
+                                  (unsigned long long)skip.backoff_ms);
+                }
+            }
+            skip.skips += 1;
+            UntrackImage(image, image_id);
+            image.flags |= ImageFlagBits::CpuModified;
+            runtime.TransitionImageLayout(image);
+            return;
+        }
+    }
+#endif
+#ifdef __OPENORBIS__
+    {
+        size_t failed_bytes = 0;
+        if (PS4SplitUpload(image, false, failed_bytes) == 1) { // 1.1.0 staging-split
+            runtime.InsertUploadMemoryBarrier();
+            return;
+        }
+    }
+#endif
     auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
     UploadImageContents(image, staging);
     runtime.InsertUploadMemoryBarrier();
@@ -1843,6 +2354,14 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& config) {
     }
     const u32 layer_offset = config.BaseLayer() * info.layer_stride;
     const GPUVAddr image_gpu_addr = config.Address() - layer_offset;
+#ifdef __OPENORBIS__
+    // 1.1.0 tex-oom-skip: an image created for a sampled texture may be skipped when out of memory.
+    struct OomSkipScope {
+        bool prev = PS4Mem::tex_oom_skip.scope;
+        OomSkipScope() { PS4Mem::tex_oom_skip.scope = true; }
+        ~OomSkipScope() { PS4Mem::tex_oom_skip.scope = prev; }
+    } oom_skip_scope;
+#endif
     const ImageId image_id = FindOrInsertImage(info, image_gpu_addr);
     if (!image_id) {
         return NULL_IMAGE_VIEW_ID;
@@ -2154,6 +2673,280 @@ bool TextureCache<P>::QueueAsyncDecodeChunked(Image& image, ImageId image_id) {
 }
 #endif
 
+#ifdef __OPENORBIS__
+/// 1.1.0 staging-split (texture_cache/ps4_staging_split.h, agent BH). Vulkan runtime only (the
+/// GL runtime has no TransitionImageLayout / PS4TryUploadStagingBuffer; it is not built for PS4).
+template <typename R, typename I>
+concept PS4SplitRuntime = requires(R& r, I& image, size_t n, decltype(r.UploadStagingBuffer(n))& out) {
+    { r.PS4TryUploadStagingBuffer(n, out) } -> std::convertible_to<bool>;
+    r.TransitionImageLayout(image);
+};
+
+template <class P>
+size_t TextureCache<P>::PS4UploadRequestBytes(const Image& image) const {
+    const size_t bytes = MapSizeBytes(image);
+    if (PS4Mem::GetFlags().staging_split && bytes > PS4Split::kChunkBytes &&
+        False(image.flags & ImageFlagBits::AcceleratedUpload) && image.info.num_samples <= 1 &&
+        False(image.flags & ImageFlagBits::Rescaled)) {
+        return PS4Split::kChunkBytes; // usually: a layout it can't cut falls back to the whole size
+    }
+    return bytes;
+}
+
+template <class P>
+int TextureCache<P>::PS4SplitUpload(Image& image, bool try_oom, size_t& failed_bytes) {
+    if constexpr (!PS4SplitRuntime<Runtime, Image>) {
+        return 0;
+    } else {
+        auto& stats = PS4Mem::staging_split;
+        const size_t total = MapSizeBytes(image);
+        if (!PS4Mem::GetFlags().staging_split || total <= PS4Split::kChunkBytes ||
+            True(image.flags & ImageFlagBits::AcceleratedUpload) || image.info.num_samples > 1 ||
+            True(image.flags & ImageFlagBits::Rescaled)) {
+            return 0;
+        }
+        const bool converted = True(image.flags & ImageFlagBits::Converted);
+        const ImageInfo& info = image.info;
+        std::vector<PS4Split::Source> unswizzled;
+        std::vector<PS4Split::Source> converted_sources;
+        boost::container::small_vector<BufferImageCopy, 16> input_copies;
+        if (!PS4UnswizzleSources(info, unswizzled) || (converted && info.type == ImageType::Linear)) {
+            stats.fallback.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        if (converted) {
+            for (const PS4Split::Source& source : unswizzled) {
+                input_copies.push_back(source.copy);
+            }
+            if (!PS4ConvertedSources(info, std::span<const BufferImageCopy>(input_copies.data(), input_copies.size()),
+                                     converted_sources)) {
+                stats.fallback.fetch_add(1, std::memory_order_relaxed);
+                return 0;
+            }
+        }
+        const std::vector<PS4Split::Source>& sources = converted ? converted_sources : unswizzled;
+        const PS4Split::Plan plan = PS4Split::MakePlan(sources);
+        if (!plan.ok || plan.chunks.size() < 2) {
+            stats.fallback.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        static int traced = 0;
+        if (traced < 8) {
+            ++traced;
+            PS4Mem::Trace("gpumem: 1.1.0 staging-split: texture upload of %zu KiB (format %u, %ux%ux%u, %d layers, %d "
+                          "levels%s) in %zu chunks of at most %zu KiB (%zu pieces, %zu over the limit)",
+                          total >> 10, unsigned(info.format), info.size.width, info.size.height, info.size.depth,
+                          int(info.resources.layers), int(info.resources.levels), converted ? ", converted" : "",
+                          plan.chunks.size(), plan.largest >> 10, plan.pieces.size(), plan.oversize);
+        }
+        // Same reads as UploadImageContents (guest data, then for converted images the unswizzled
+        // copy in host memory), then each chunk is filled and recorded in order.
+        upload_stats.texture_count.fetch_add(1, std::memory_order_relaxed);
+        upload_stats.texture_cpu_bytes.fetch_add(image.guest_size_bytes, std::memory_order_relaxed);
+        std::optional<Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead>> swizzle_data;
+        std::span<const u8> input;
+        if (info.type != ImageType::Linear) {
+            swizzle_data.emplace(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
+            input = std::span<const u8>(swizzle_data->data(), swizzle_data->size());
+        }
+        if (converted) {
+            upload_stats.texture_converted_bytes.fetch_add(image.guest_size_bytes, std::memory_order_relaxed);
+            unswizzle_data_buffer.resize_destructive(image.unswizzled_size_bytes);
+            (void)UnswizzleImage(*gpu_memory, image.gpu_addr, info, input, unswizzle_data_buffer);
+        }
+        // Only for a converted level whose single layer is over the limit: that layer converted
+        // once into host memory, then copied out by rows.
+        std::vector<u8> layer_scratch;
+        u32 scratch_source = ~0u;
+        s32 scratch_layer = -1;
+        // Several chunks touch different subresources: make the whole image's layout valid first,
+        // so every chunk's copy starts from GENERAL (not UNDEFINED, which may drop earlier chunks).
+        runtime.TransitionImageLayout(image);
+        for (const PS4Split::Chunk& chunk : plan.chunks) {
+            decltype(runtime.UploadStagingBuffer(chunk.bytes)) staging{};
+            if (try_oom) {
+                if (!runtime.PS4TryUploadStagingBuffer(chunk.bytes, staging)) {
+                    failed_bytes = chunk.bytes;
+                    return 2;
+                }
+            } else {
+                staging = runtime.UploadStagingBuffer(chunk.bytes);
+            }
+            stats.chunks.fetch_add(1, std::memory_order_relaxed);
+            stats.split_bytes.fetch_add(chunk.bytes, std::memory_order_relaxed);
+            boost::container::small_vector<BufferImageCopy, 16> copies;
+            for (size_t i = chunk.first_piece; i < chunk.first_piece + chunk.num_pieces; ++i) {
+                const PS4Split::Piece& piece = plan.pieces[i];
+                const std::span<u8> out = staging.mapped_span.subspan(piece.chunk_offset, piece.bytes);
+                if (!converted) {
+                    PS4UnswizzlePiece(*gpu_memory, image.gpu_addr, info, input, sources[piece.source], piece, out);
+                } else if (piece.part_count == 0) {
+                    PS4ConvertLayers(unswizzle_data_buffer, info,
+                                     std::span<const BufferImageCopy>(input_copies.data(), input_copies.size()),
+                                     piece.source, piece.layer_first, piece.layer_count, out);
+                } else {
+                    const PS4Split::Source& source = sources[piece.source];
+                    if (scratch_source != piece.source || scratch_layer != piece.layer_first) {
+                        try {
+                            layer_scratch.resize(source.layer_bytes);
+                        } catch (const std::bad_alloc&) {
+                            if (!try_oom) {
+                                throw;
+                            }
+                            failed_bytes = source.layer_bytes;
+                            return 2;
+                        }
+                        PS4ConvertLayers(unswizzle_data_buffer, info,
+                                         std::span<const BufferImageCopy>(input_copies.data(), input_copies.size()),
+                                         piece.source, piece.layer_first, 1, layer_scratch);
+                        scratch_source = piece.source;
+                        scratch_layer = piece.layer_first;
+                    }
+                    const size_t layer_start =
+                        source.copy.buffer_offset + size_t(piece.layer_first) * source.layer_bytes;
+                    std::memcpy(out.data(), layer_scratch.data() + (piece.src_offset - layer_start), piece.bytes);
+                }
+                copies.push_back(piece.copy);
+            }
+            image.UploadMemory(staging, FixSmallVectorADL(copies));
+        }
+        stats.image_uploads.fetch_add(1, std::memory_order_relaxed);
+        stats.oversize.fetch_add(plan.oversize, std::memory_order_relaxed);
+        return 1;
+    }
+}
+
+template <class P>
+bool TextureCache<P>::PS4SplitUploadHost(Image& image, std::span<const u8> data,
+                                         std::span<const BufferImageCopy> copies) {
+    if constexpr (!PS4SplitRuntime<Runtime, Image>) {
+        return false;
+    } else {
+        if (!PS4Mem::GetFlags().staging_split || data.size() <= PS4Split::kChunkBytes ||
+            image.info.num_samples > 1 || True(image.flags & ImageFlagBits::Rescaled)) {
+            return false;
+        }
+        // The decoded layout is ConvertImage's: its sources follow from the unswizzled copies. The
+        // given copies (a tex-astc-chunked part: some layers, base_layer set) must match them.
+        std::vector<PS4Split::Source> unswizzled;
+        std::vector<PS4Split::Source> sources;
+        if (!PS4UnswizzleSources(image.info, unswizzled) || copies.empty()) {
+            PS4Mem::staging_split.fallback.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        boost::container::small_vector<BufferImageCopy, 16> input_copies;
+        for (const BufferImageCopy& copy : copies) {
+            const s32 level = copy.image_subresource.base_level;
+            if (level < 0 || size_t(level) >= unswizzled.size()) {
+                return false;
+            }
+            BufferImageCopy in = unswizzled[size_t(level)].copy;
+            in.image_subresource.num_layers = copy.image_subresource.num_layers;
+            in.buffer_size = unswizzled[size_t(level)].layer_bytes * size_t(copy.image_subresource.num_layers);
+            input_copies.push_back(in);
+        }
+        if (!PS4ConvertedSources(image.info, std::span<const BufferImageCopy>(input_copies.data(), input_copies.size()),
+                                 sources) || sources.size() != copies.size()) {
+            PS4Mem::staging_split.fallback.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        size_t end = 0;
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const BufferImageCopy& given = copies[i];
+            PS4Split::Source& source = sources[i];
+            if (given.buffer_offset != source.copy.buffer_offset || given.buffer_row_length != source.copy.buffer_row_length ||
+                given.buffer_image_height != source.copy.buffer_image_height || given.image_extent != source.copy.image_extent ||
+                given.image_offset != source.copy.image_offset) {
+                PS4Mem::staging_split.fallback.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            source.copy.image_subresource.base_layer = given.image_subresource.base_layer;
+            end = (std::max)(end, size_t(source.copy.buffer_offset + source.layer_bytes * size_t(given.image_subresource.num_layers)));
+        }
+        if (end > data.size()) {
+            PS4Mem::staging_split.fallback.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const PS4Split::Plan plan = PS4Split::MakePlan(sources);
+        if (!plan.ok || plan.chunks.size() < 2) {
+            return false;
+        }
+        runtime.TransitionImageLayout(image);
+        for (const PS4Split::Chunk& chunk : plan.chunks) {
+            auto staging = runtime.UploadStagingBuffer(chunk.bytes);
+            PS4Mem::staging_split.chunks.fetch_add(1, std::memory_order_relaxed);
+            PS4Mem::staging_split.split_bytes.fetch_add(chunk.bytes, std::memory_order_relaxed);
+            boost::container::small_vector<BufferImageCopy, 16> chunk_copies;
+            for (size_t i = chunk.first_piece; i < chunk.first_piece + chunk.num_pieces; ++i) {
+                const PS4Split::Piece& piece = plan.pieces[i];
+                std::memcpy(staging.mapped_span.data() + piece.chunk_offset, data.data() + piece.src_offset, piece.bytes);
+                chunk_copies.push_back(piece.copy);
+            }
+            image.UploadMemory(staging, FixSmallVectorADL(chunk_copies));
+        }
+        PS4Mem::staging_split.image_uploads.fetch_add(1, std::memory_order_relaxed);
+        PS4Mem::staging_split.oversize.fetch_add(plan.oversize, std::memory_order_relaxed);
+        return true;
+    }
+}
+
+template <class P>
+bool TextureCache<P>::PS4SplitDownload(Image& image) {
+    if constexpr (!PS4SplitRuntime<Runtime, Image>) {
+        return false;
+    } else {
+        if (!PS4Mem::GetFlags().staging_split || image.unswizzled_size_bytes <= PS4Split::kChunkBytes ||
+            image.info.num_samples > 1 || True(image.flags & ImageFlagBits::Rescaled)) {
+            return false;
+        }
+        std::vector<PS4Split::Source> sources;
+        if (!PS4DownloadSources(image.info, sources)) {
+            PS4Mem::staging_split.fallback.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const PS4Split::Plan plan = PS4Split::MakePlan(sources);
+        if (!plan.ok || plan.chunks.size() < 2) {
+            PS4Mem::staging_split.fallback.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        // Every chunk is recorded, one wait for the GPU, then each piece goes to guest memory.
+        boost::container::small_vector<decltype(runtime.DownloadStagingBuffer(0)), 16> maps;
+        for (const PS4Split::Chunk& chunk : plan.chunks) {
+            maps.push_back(runtime.DownloadStagingBuffer(chunk.bytes));
+            PS4Mem::staging_split.chunks.fetch_add(1, std::memory_order_relaxed);
+            PS4Mem::staging_split.split_bytes.fetch_add(chunk.bytes, std::memory_order_relaxed);
+            boost::container::small_vector<BufferImageCopy, 16> copies;
+            for (size_t i = chunk.first_piece; i < chunk.first_piece + chunk.num_pieces; ++i) {
+                copies.push_back(plan.pieces[i].copy);
+            }
+            image.DownloadMemory(maps.back(), FixSmallVectorADL(copies));
+        }
+        runtime.Finish();
+        for (size_t c = 0; c < plan.chunks.size(); ++c) {
+            const PS4Split::Chunk& chunk = plan.chunks[c];
+            const std::span<const u8> mapped = maps[c].mapped_span;
+            for (size_t i = chunk.first_piece; i < chunk.first_piece + chunk.num_pieces; ++i) {
+                const PS4Split::Piece& piece = plan.pieces[i];
+                PS4SwizzlePiece(*gpu_memory, image.gpu_addr, image.info, sources[piece.source], piece,
+                                mapped.subspan(piece.chunk_offset, piece.bytes), swizzle_data_buffer);
+            }
+        }
+        static int traced = 0;
+        if (traced < 8) {
+            ++traced;
+            PS4Mem::Trace("gpumem: 1.1.0 staging-split: texture download of %u KiB (format %u, %ux%u, %d layers, %d "
+                          "levels) in %zu chunks of at most %zu KiB",
+                          image.unswizzled_size_bytes >> 10, unsigned(image.info.format), image.info.size.width,
+                          image.info.size.height, int(image.info.resources.layers), int(image.info.resources.levels),
+                          plan.chunks.size(), plan.largest >> 10);
+        }
+        PS4Mem::staging_split.image_downloads.fetch_add(1, std::memory_order_relaxed);
+        PS4Mem::staging_split.oversize.fetch_add(plan.oversize, std::memory_order_relaxed);
+        return true;
+    }
+}
+#endif
+
 template <class P>
 void TextureCache<P>::QueueAsyncUnswizzle(Image& image, ImageId image_id) {
     if (True(image.flags & ImageFlagBits::IsDecoding)) {
@@ -2193,6 +2986,19 @@ void TextureCache<P>::TickAsyncDecode() {
             continue;
         }
         Image& image = slot_images[async_decode->image_id];
+#ifdef __OPENORBIS__
+        // 1.1.0 staging-split: decoded data over 8 MiB goes up in chunks of at most 8 MiB.
+        if (PS4SplitUploadHost(image,
+                               std::span<const u8>(async_decode->decoded_data.data(), async_decode->decoded_data.size()),
+                               std::span<const BufferImageCopy>(async_decode->copies.data(), async_decode->copies.size()))) {
+            if (!async_decode->parts_left || --*async_decode->parts_left == 0) {
+                image.flags &= ~ImageFlagBits::IsDecoding;
+            }
+            has_uploads = true;
+            i = async_decodes.erase(i);
+            continue;
+        }
+#endif
         // A part (tex-astc-chunked) needs a staging buffer of its own size only.
         auto staging = runtime.UploadStagingBuffer(async_decode->parts_left ? async_decode->decoded_data.size()
                                                                             : MapSizeBytes(image));
@@ -2326,6 +3132,9 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
     }
     ASSERT_MSG(cpu_addr, "Tried to insert an image to an invalid gpu_addr={:#x}", gpu_addr);
     const ImageId image_id = JoinImages(info, gpu_addr, *cpu_addr);
+    if (!image_id) {
+        return ImageId{}; // PS4 1.1.0 tex-oom-skip: a sampled texture skipped for lack of GPU memory
+    }
     const Image& image = slot_images[image_id];
     // Using "image.gpu_addr" instead of "gpu_addr" is important because it might be different
     const auto [it, is_new] = image_allocs_table.try_emplace(image.gpu_addr);
@@ -2340,6 +3149,17 @@ template <class P>
 ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr) {
     ImageInfo new_info = info;
     const size_t size_bytes = CalculateGuestSizeInBytes(new_info);
+#ifdef __OPENORBIS__
+    // 1.1.0 tex-oom-skip: a sampled texture that failed recently waits out its backoff (no new try,
+    // so no relief stall), before anything below touches the overlapping images.
+    const GPUVAddr ps4_request_addr = gpu_addr;
+    if (PS4Mem::tex_oom_skip.scope && PS4Mem::GetFlags().tex_oom_skip &&
+        PS4Mem::tex_oom_skip.Waiting(ps4_request_addr, u32(info.format), PS4Mem::NowMs())) {
+        PS4Mem::tex_oom_skip.skipped = true;
+        PS4Mem::tex_oom_skip.skips += 1;
+        return ImageId{};
+    }
+#endif
     const bool broken_views = runtime.HasBrokenTextureViewFormats();
     const bool native_bgr = runtime.HasNativeBgr();
     join_overlap_ids.clear();
@@ -2434,6 +3254,59 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     }
 
     const ImageId new_image_id = slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+#ifdef __OPENORBIS__
+    // 1.1.0 tex-oom-skip (texture_cache/ps4_memory.h): the image got no GPU memory, even after
+    // gpu-oom-relief (vk_texture_cache.cpp MakeImageOrOom). Nothing has used it yet and none of the
+    // overlapping images has been changed beyond flags and scaling, so it can simply be dropped.
+    if constexpr (requires { slot_images[new_image_id].PS4AllocFailed(); }) {
+        Image& failed = slot_images[new_image_id];
+        if (failed.PS4AllocFailed()) {
+            auto& skip = PS4Mem::tex_oom_skip;
+            const bool sampled = skip.scope;
+            const u64 now = PS4Mem::NowMs();
+            if (sampled) {
+                skip.NoteFailure(ps4_request_addr, u32(info.format), now);
+            }
+            if (skip.lines < 24) {
+                ++skip.lines;
+                const PS4Mem::DirectMemoryFreeInfo dfree = PS4Mem::DirectMemoryFreeWalk();
+                PS4Mem::Trace("gpumem: 1.1.0 tex-oom-skip: no GPU memory for a %s image at gpu 0x%llx: format %u%s, "
+                              "type %u, %ux%ux%u, %d layers, %d levels, %u samples; guest %u KiB, converted %u KiB, "
+                              "host ~%u KiB; direct memory free %llu MiB (largest %llu); %s",
+                              sampled ? "sampled" : "render target/blit/DMA", (unsigned long long)gpu_addr,
+                              unsigned(new_info.format), IsPixelFormatASTC(new_info.format) ? " (ASTC)" : "",
+                              unsigned(new_info.type), new_info.size.width, new_info.size.height,
+                              new_info.size.depth, int(new_info.resources.layers),
+                              int(new_info.resources.levels), unsigned(new_info.num_samples),
+                              failed.guest_size_bytes >> 10, failed.converted_size_bytes >> 10,
+                              MapSizeBytes(failed) >> 10, (unsigned long long)(dfree.total >> 20),
+                              (unsigned long long)(dfree.largest >> 20),
+                              sampled ? "skipped: drawn black, tried again later (2-32 s backoff)"
+                                      : "not a sampled texture: aborting as before");
+            }
+            // Drop the object (moved out first: when not sampled, its error is thrown below).
+            Image dropped = std::move(failed);
+            slot_images.erase(new_image_id);
+            for (const ImageId id : join_left_aliased_ids) {
+                slot_images[id].CheckAliasState(); // region_check flagged them Alias; no alias was added
+            }
+            for (const ImageId id : join_right_aliased_ids) {
+                slot_images[id].CheckAliasState();
+            }
+            if (!sampled) {
+                // The exception the constructor threw before tex-oom-skip, now outside the noexcept
+                // SlotVector::insert. Nothing on the GPU thread catches it: it still aborts, as before.
+                dropped.PS4ThrowAllocFailure();
+            }
+            skip.skipped = true;
+            skip.skips += 1;
+            return ImageId{};
+        }
+        if (PS4Mem::tex_oom_skip.scope && PS4Mem::tex_oom_skip.failures != 0) {
+            PS4Mem::tex_oom_skip.NoteSuccess(ps4_request_addr, u32(info.format));
+        }
+    }
+#endif
     Image& new_image = slot_images[new_image_id];
 
     new_image.allocation_tick = frame_tick;

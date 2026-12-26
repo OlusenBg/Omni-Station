@@ -1,6 +1,7 @@
 #include <string>
 #include <mutex>
 #include <cstdio>
+#include <cstring>
 #include <atomic>
 #include <sys/stat.h>
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -113,26 +114,53 @@ unsigned PS4CacheMiB(std::size_t core_index, unsigned default_mib, unsigned safe
     return use;
 }
 
-/// 0.4.0 (agent P): /data/switch-emu/jit-shared-cache (opt-in) - one JIT code cache shared by all
-/// cores of the game's process instead of one per core (dynarmic a64_interface.cpp; see
-/// research/shared-cache-0.4.0.md). The file may hold the size in MiB (`flagtext jit-shared-cache 224`,
-/// 64-256); default 192 (the per-core caches took 64+64+64+16 = 208).
-bool PS4SharedCacheRequested(unsigned* mib) {
-    *mib = 192;
-    FILE* f = std::fopen("/data/switch-emu/jit-shared-cache", "r");
-    if (!f)
-        return false;
-    unsigned v = 0;
-    if (std::fscanf(f, "%u", &v) == 1 && v != 0)
-        *mib = v < 64 ? 64 : (v > 256 ? 256 : v);
-    std::fclose(f);
-    return true;
+/// 0.4.0 (agent P): one JIT code cache shared by all cores of the game's process instead of one per
+/// core (dynarmic a64_interface.cpp; see research/shared-cache-0.4.0.md).
+/// 1.1.0 (agent AX): ON by default, 256 MiB asked (stepped down by PS4SharedCacheMiB; TotK walking
+/// 7.4 -> 10.2 fps, compile storms 36% -> 1% of seconds). /data/switch-emu/jit-shared-cache-off: one
+/// cache per core again (64/64/64/16, jit-cache-mb). /data/switch-emu/jit-shared-cache may still hold
+/// the size in MiB (`flagtext jit-shared-cache 224`, 64-256; empty file = 256). Read once per boot.
+struct PS4SharedCacheChoice {
+    bool on;
+    unsigned mib;
+    const char* source; ///< "default", "jit-shared-cache" (size from the flag file) or "jit-shared-cache-off"
+};
+const PS4SharedCacheChoice& PS4SharedCacheRequested() {
+    static const PS4SharedCacheChoice choice = [] {
+        struct stat st;
+        if (stat("/data/switch-emu/jit-shared-cache-off", &st) == 0)
+            return PS4SharedCacheChoice{false, 0, "jit-shared-cache-off"};
+        PS4SharedCacheChoice c{true, 256, "default"};
+        if (FILE* f = std::fopen("/data/switch-emu/jit-shared-cache", "r")) {
+            c.source = "jit-shared-cache";
+            unsigned v = 0;
+            if (std::fscanf(f, "%u", &v) == 1 && v != 0)
+                c.mib = v < 64 ? 64 : (v > 256 ? 256 : v);
+            std::fclose(f);
+        }
+        return c;
+    }();
+    return choice;
+}
+
+/// Whether dynarmic can share the cache with this CPU accuracy (PS4CanShare in a64_interface.cpp:
+/// the global monitor must be ignored). If it can't, every core would make its own cache of the
+/// SHARED size (4 x up to 256 MiB), so the shared size is only asked when this holds; MakeJit checks
+/// the final config again. Auto (the default) always ignores it, Unsafe with its option.
+bool PS4SharedCacheAccuracyOk() {
+    const auto acc = Settings::values.cpu_accuracy.GetValue();
+    return acc == Settings::CpuAccuracy::Auto ||
+           (acc == Settings::CpuAccuracy::Unsafe && Settings::values.cpuopt_unsafe_ignore_global_monitor.GetValue());
 }
 
 /// The shared cache's size, probed like PS4CacheMiB (288 MiB of flexible memory must stay free; step
 /// down by 8 MiB, at worst to 160 = the 0.1.8 total of 48+48+48+16, taken without a probe). Once per
 /// process: the first core's Jit creates the cache, the others join it.
-unsigned PS4SharedCacheMiB(const void* process, unsigned want) {
+/// Memory floor (1.1.0 default): the same rule as the per-core caches - anything above 160 MiB
+/// (what 48+48+48+16 always took) is kept only if 288 MiB of flexible memory stays free for the GPU
+/// page table, Mesa and the app heap. On dev12 TotK: 256 left 98 MiB (spills out of the system pool),
+/// 216 was kept, and flexible memory free was 354 MiB with it - the same as with 64/64/64/16.
+unsigned PS4SharedCacheMiB(const void* process, unsigned want, const char* source) {
     static std::mutex m;
     static const void* decided_for = nullptr;
     static unsigned decided = 0;
@@ -153,16 +181,17 @@ unsigned PS4SharedCacheMiB(const void* process, unsigned want) {
             }
         }
     }
-    char line[256];
+    const char* src = std::strcmp(source, "default") == 0 ? "default; jit-shared-cache-off: one per core" : "size from flag file jit-shared-cache";
+    char line[320];
     if (use == want)
         std::snprintf(line, sizeof(line),
-                      "jit: shared code cache %u MiB for all cores of the game (jit-shared-cache; %zu MiB flexible memory free with it)",
-                      use, avail >> 20);
+                      "jit: shared code cache %u MiB for all cores of the game (%s; %zu MiB flexible memory free with it)",
+                      use, src, avail >> 20);
     else
         std::snprintf(line, sizeof(line),
-                      "jit: shared code cache %u MiB for all cores of the game (jit-shared-cache asked %u: %zu MiB flexible memory "
-                      "free with it; stepped down by 8 MiB to the largest that leaves 288 MiB)",
-                      use, want, first_avail >> 20);
+                      "jit: shared code cache %u MiB for all cores of the game (%s, asked %u: %zu MiB flexible memory "
+                      "free with it; stepped down by 8 MiB to the largest that leaves 288 MiB%s)",
+                      use, src, want, first_avail >> 20, use == safe_mib ? ", or the 160 MiB floor" : "");
     if (ps4_boot_trace)
         ps4_boot_trace(line);
     decided_for = process;
@@ -220,7 +249,9 @@ std::chrono::steady_clock::time_point last_build{};
 bool Wanted() {
     static const bool on = [] {
         struct stat st;
-        return stat("/data/switch-emu/profile", &st) == 0 && stat("/data/switch-emu/profile-guest", &st) == 0; // 0.5.0: opt-in (suspected Pico Park hang)
+        // 0.5.0: opt-in (suspected Pico Park hang); 1.1.0: the profiler is on by the setting or profiler-on
+        return (stat("/data/switch-emu/profile", &st) == 0 || stat("/data/switch-emu/profiler-on", &st) == 0) &&
+               stat("/data/switch-emu/profile-guest", &st) == 0;
     }();
     return on;
 }
@@ -747,15 +778,17 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     config.code_cache_size = std::uint32_t(m_core_index == 3 ? 16_MiB : 48_MiB);
     if (((ps4_jit_big && ps4_jit_big()) || (ps4_jit_dmem && ps4_jit_dmem())) && m_core_index != 3)
         config.code_cache_size = std::uint32_t(64_MiB);
-    // 0.4.0 (agent P): jit-shared-cache (opt-in) - one cache for all cores of the game (dynarmic
+    // 0.4.0 (agent P): jit-shared-cache - one cache for all cores of the game (dynarmic
     // shares it when cycle counting is off and the global monitor is ignored, i.e. multicore + the
     // Auto/Unsafe presets; otherwise each core makes its own cache of this size, which the
     // "jit: core N ... joined/created" lines would then be missing for).
-    unsigned ps4_shared_mib = 0;
+    // 1.1.0 (agent AX): on by default (jit-shared-cache-off), only asked when dynarmic will really share
+    // it (multicore + an accuracy that ignores the global monitor), see PS4SharedCacheAccuracyOk.
     if (page_table && m_cb && m_cb->m_process != nullptr && m_cb->m_process->IsApplication() && m_uses_wall_clock &&
-        PS4SharedCacheRequested(&ps4_shared_mib)) {
+        PS4SharedCacheRequested().on && PS4SharedCacheAccuracyOk()) {
         config.ps4_shared_code_cache = true;
-        config.code_cache_size = std::uint32_t(PS4SharedCacheMiB(m_cb->m_process, ps4_shared_mib)) << 20;
+        config.code_cache_size =
+            std::uint32_t(PS4SharedCacheMiB(m_cb->m_process, PS4SharedCacheRequested().mib, PS4SharedCacheRequested().source)) << 20;
     } else
     // 0.3.0 (agent N): 64/64/64/16 MiB by default for the game (probed; see PS4CacheMiB).
     if (page_table && m_cb && m_cb->m_process != nullptr && m_cb->m_process->IsApplication())
@@ -868,6 +901,18 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     default:
         break;
     }
+#ifdef __OPENORBIS__
+    // 1.1.0 (agent AX): safety net for PS4SharedCacheAccuracyOk - if the final config keeps the global
+    // monitor, dynarmic would give every core its own cache of the shared size; use the per-core sizes.
+    if (config.ps4_shared_code_cache && config.global_monitor &&
+        !config.HasOptimization(Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
+        config.ps4_shared_code_cache = false;
+        config.code_cache_size =
+            std::uint32_t(PS4CacheMiB(m_core_index, m_core_index == 3 ? 16 : 64, m_core_index == 3 ? 16 : 48)) << 20;
+        if (ps4_boot_trace)
+            ps4_boot_trace("jit: shared code cache NOT used (cpu accuracy keeps the global monitor): one cache per core");
+    }
+#endif
     if (!Settings::IsFastmemEnabled()) {
         config.fastmem_pointer = std::nullopt;
         config.fastmem_exclusive_access = false;
@@ -968,9 +1013,13 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
                       flag("/data/switch-emu/jit-cache-mb") ? "from jit-cache-mb" : "64/64/64/16 (default)");
         ps4_boot_trace(line);
         // 0.4.0 agent P (dynarmic a64_interface.cpp logs "jit: core N created/joined the shared code cache").
-        std::snprintf(line, sizeof(line), "settings: jit 0.4.0 P: code cache %s",
-                      flag("/data/switch-emu/jit-shared-cache") ? "SHARED by the game's cores (jit-shared-cache)"
-                                                                 : "one per core (default; jit-shared-cache: shared)");
+        // 1.1.0 agent AX: shared by default.
+        const PS4SharedCacheChoice& sc = PS4SharedCacheRequested();
+        std::snprintf(line, sizeof(line), "settings: jit 0.4.0 P / 1.1.0 AX: code cache %s, %u MiB asked (%s)%s",
+                      sc.on ? "SHARED by the game's cores" : "one per core (flag file jit-shared-cache-off)", sc.mib,
+                      !sc.on ? "off" : (std::strcmp(sc.source, "default") == 0 ? "default; jit-shared-cache-off: one per core"
+                                                                                : "size from flag file jit-shared-cache"),
+                      sc.on && !PS4SharedCacheAccuracyOk() ? " - NOT used: cpu accuracy keeps the global monitor" : "");
         ps4_boot_trace(line);
     }
 #endif

@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// 1.1.0 (agent BG) Smooth frames, optical-flow-lite pass 5 of 7: 3x3 median of each vector
+// component over the block grid (neighbours clamped at the edges): removes single wrong blocks.
+// Reference: flow_ref.py (median).
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, rgba32f) uniform readonly image2D field;
+layout(binding = 1, rgba32f) uniform writeonly image2D med_field;
+
+layout(push_constant) uniform Dims {
+    ivec4 lv;   // W0, H0, W1, H1
+    ivec4 grid; // CW, CH, RW, RH
+};
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= grid.z || p.y >= grid.w) {
+        return;
+    }
+    vec4 v[9];
+    int n = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            v[n++] = imageLoad(field, clamp(p + ivec2(dx, dy), ivec2(0), grid.zw - 1));
+        }
+    }
+    // Insertion sort per component (9 values): the 5th is the median.
+    for (int i = 1; i < 9; i++) {
+        const vec4 x = v[i];
+        vec4 lo = x;
+        for (int j = i - 1; j >= 0; j--) {
+            const vec4 a = v[j];
+            const vec4 mn = min(a, lo);
+            const vec4 mx = max(a, lo);
+            v[j + 1] = mx;
+            lo = mn;
+        }
+        v[0] = lo;
+    }
+    imageStore(med_field, p, v[4]);
+}

@@ -151,9 +151,16 @@ public:
     /// PS4 (common/ps4_codegen_flags.h): a value pushed out of a register an emitter needs goes to a
     /// free register of the same kind before the stack spill area.
     bool spill_into_free_registers = false;
+    /// 1.1.0 (agent AV) jit-loc-hint (common/ps4_codegen_flags.h): ValueLocation remembers where it
+    /// last found (or DefineValue put) a value and checks that location first.
+    bool loc_hint = false;
 
     ArgumentInfo GetArgumentInfo(const IR::Inst* inst) noexcept;
     void RegisterPseudoOperation(const IR::Inst* inst) noexcept;
+    /// 1.1.0 (agent AR): an instruction emitted as nothing (jit-nzcv-lookahead's skipped NZCV capture,
+    /// jit-ldp-walk's grouped accesses): its uses of its arguments are consumed (as a pseudo-op's),
+    /// with no check of its own value (it is never defined).
+    void ConsumeArgumentsOf(const IR::Inst* inst) noexcept;
     inline bool IsValueLive(const IR::Inst* inst) const noexcept {
         return !!ValueLocation(inst);
     }
@@ -292,6 +299,17 @@ private:
     alignas(64) std::array<HostLocInfo, NonSpillHostLocCount + SpillCount> hostloc_info;
     // Locations handed out by the non-const LocInfo() since the last EndOfAllocScope (one bit each).
     std::array<u64, (NonSpillHostLocCount + SpillCount + 63) / 64> dirty_locs{};
+    // jit-loc-hint: a direct-mapped memo value -> host location (Insts are 128-byte objects, so
+    // consecutive instructions get consecutive slots). Only a hint: ValueLocation checks that the
+    // location still holds the value; a value is in at most one location, so the answer is the one
+    // the full scan gives (DYNARMIC_VERIFY_LOC_HINT builds check exactly that on every lookup).
+    static constexpr size_t loc_hint_slots = 64;
+    mutable std::array<const IR::Inst*, loc_hint_slots> loc_hint_inst{};
+    mutable std::array<u8, loc_hint_slots> loc_hint_loc{};
+    static size_t LocHintSlot(const IR::Inst* inst) noexcept {
+        return (std::bit_cast<std::uintptr_t>(inst) >> 7) & (loc_hint_slots - 1);
+    }
+    std::optional<HostLoc> ValueLocationScan(const IR::Inst* value) const noexcept;
     std::bitset<32> gpr_order;
     bool in_host_call = false;  ///< HostCall is clearing the caller-saved registers
     std::bitset<32> xmm_order;

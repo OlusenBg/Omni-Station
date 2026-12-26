@@ -6,7 +6,9 @@
 samples.log (externals/ps4sup/sampler.cpp) lists, per thread and 10 s window, the share of
 samples per 16-byte bucket: "elf" (Eden, ELF addresses), "jit" (recompiled guest code) and
 "sys" (PS4 system libraries). This adds the windows up, symbolizes the elf buckets and prints
-each thread's busiest functions. Run in the build container (docker/run.sh), which has
+each thread's busiest functions ("sys<-elf": a system call, named by the eboot function that
+made it). For the 1.1.0 frame profile (frametime.log) and a ranked report, see tools/profile-report.py.
+Run in the build container (docker/run.sh), which has
 llvm-symbolizer-21 and keeps each packaged version's ELF as /build/oelf/eden-cli-v<version>.elf.
 """
 import collections
@@ -31,13 +33,13 @@ for line in open(log, errors="replace"):
         if m.group(4) is not None:
             busy[current].append(int(m.group(4)))
         continue
-    m = re.match(r"\s+([\d.]+)% (elf|jit|sys) (0x[0-9a-f]+)", line)
+    m = re.match(r"\s+([\d.]+)% (elf|jit|sys<-elf|sys) (0x[0-9a-f]+)", line)
     if m and current:
         count = float(m.group(1)) / 100.0 * window_samples
         threads[current][(m.group(2), int(m.group(3), 16))] += count
-        kinds[current][m.group(2)] += count
+        kinds[current]["sys" if m.group(2) == "sys<-elf" else m.group(2)] += count
 
-addresses = sorted({addr for t in threads.values() for (kind, addr) in t if kind == "elf"})
+addresses = sorted({addr for t in threads.values() for (kind, addr) in t if kind in ("elf", "sys<-elf")})
 names = {}
 if addresses:
     out = subprocess.run([symbolizer, "--obj=" + elf, "--demangle"],
@@ -60,6 +62,8 @@ for name, total in totals.most_common():
             functions[names.get(addr, hex(addr))] += count
         elif kind == "jit":
             functions["[jit] recompiled guest code"] += count
+        elif kind == "sys<-elf":  # 1.1.0: a system call, named by the eboot function that made it
+            functions[f"[sys] called from {names.get(addr, hex(addr))}"] += count
         else:
             functions[f"[sys] 0x{addr & ~0xFFFFF:x} (system module)"] += count
     for fn, count in functions.most_common(25):

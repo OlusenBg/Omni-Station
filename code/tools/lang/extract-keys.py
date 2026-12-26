@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 SUP = os.path.join(ROOT, "eden", "externals", "ps4sup")
 FILES = ["status_screen.cpp", "ui_new.inc", "error_page.inc", "tester_screen.inc", "firstboot.inc", "ps4_menu.cpp",
          "error_screen.cpp", "load_error.cpp", "tester_mode.cpp", "updater.cpp", "ps4_username.cpp", "edition.cpp",
-         "first_boot.cpp"]
+         "first_boot.cpp", "diagnosis.cpp"]
 LIT = r'"((?:[^"\\\n]|\\.)*)"'
 CALL = re.compile(r'(?<![\w])(?:Tr|TrF|N_)\(\s*(' + LIT + r'(?:\s*' + LIT + r')*)')
 ONE = re.compile(LIT)

@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <boost/container/deque.hpp>
 
@@ -24,6 +26,9 @@ namespace Vulkan {
 class Device;
 class Scheduler;
 class Swapchain;
+#ifdef __OPENORBIS__
+struct PS4FrameGenState; // 1.1.0 smooth-frames (vk_present_manager.cpp)
+#endif
 
 struct Frame {
     u32 width;
@@ -76,6 +81,17 @@ private:
 
     void SetImageCount();
 
+#ifdef __OPENORBIS__
+    // 1.1.0 (agent BF) smooth-frames: "mbox2" frame generation on the VulkanPresent thread.
+    void PS4FrameGenOnPresent(Frame* frame);   // GPU thread: the gate, history image create/free
+    bool PS4FrameGenCreate(Frame* frame);      // GPU thread
+    void PS4FrameGenRelease(const char* why);  // GPU thread
+    void PS4PresentFrame(Frame* frame);        // present thread: generated frame (maybe), then the real one
+    void PS4CopyGenerated(Frame* frame);       // present thread
+    void PS4RecordHistoryCopy(const vk::CommandBuffer& cmdbuf, Frame* frame); // present thread
+    void PS4FrameGenReport();                  // present thread, every 5 s
+#endif
+
 private:
     const vk::Instance& instance;
     Core::Frontend::EmuWindow& render_window;
@@ -98,6 +114,11 @@ private:
     bool storage_supported;
     bool use_present_thread;
     std::size_t image_count{};
+#ifdef __OPENORBIS__
+    std::unique_ptr<PS4FrameGenState> fg;  ///< null unless /data/switch-emu/smooth-frames
+    std::atomic<size_t> present_queue_size{0}; ///< frames in present_queue (read without its lock)
+    bool fg_copy_history{false};           ///< present thread: CopyToSwapchainImpl also copies to history
+#endif
 };
 
 } // namespace Vulkan

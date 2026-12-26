@@ -14,6 +14,49 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+/* 1.1.0 emutls-fast (agent AY; default on, flag file /data/switch-emu/emutls-fast-off; host builds:
+ * EDEN_EMUTLS_FAST_OFF=1). Every thread_local read in Eden (-femulated-tls) comes here, and the
+ * lookup below asks libkernel's pthread_getspecific for the thread's array on every call: ~0.7% of
+ * the emulated cores' samples in TotK (callers: KernelCore's tls_data - GetCurrentHostThreadID on
+ * every rasterizer-tracked guest read, GetCurrentEmuThread, CurrentPhysicalCore -, dynarmic's
+ * Jit::Impl::Run, libc++). With the flag the array pointer is also kept in a NATIVE thread-local
+ * (this file is compiled with -fno-emulated-tls, externals/CMakeLists.txt, like ps4_runtime.cpp
+ * whose malloc wrappers have used native initial-exec TLS on hardware since 1.0.0), so a lookup is
+ * a few loads. A native thread-local starts at zero in every new thread, so a reused thread
+ * control block can never see an old thread's array. The cached pointer is only ever the value
+ * pthread_getspecific would return: it is set wherever the key's value is set, and cleared when
+ * libthr hands the array to the key's destructor at thread exit. Everything else (allocation,
+ * indices, destructor order, re-creation during thread exit) is unchanged. */
+typedef struct emutls_address_array emutls_address_array_fwd;
+static __thread emutls_address_array_fwd* t_emutls_array __attribute__((tls_model("initial-exec")));
+static int g_emutls_fast = -1; /* -1 not read yet, 0 off, 1 on (atomic accesses) */
+
+static int emutls_fast_resolve(void) {
+    int on = __atomic_load_n(&g_emutls_fast, __ATOMIC_ACQUIRE);
+    if (on >= 0)
+        return on;
+    /* Nested calls while the flag file is read (stat should not touch thread_locals) use the old path. */
+    static int resolving = 0;
+    if (__atomic_exchange_n(&resolving, 1, __ATOMIC_ACQ_REL))
+        return 0;
+#ifdef __OPENORBIS__
+    struct stat st;
+    on = stat("/data/switch-emu/emutls-fast-off", &st) == 0 ? 0 : 1;
+#else
+    const char* e = getenv("EDEN_EMUTLS_FAST_OFF");
+    on = (e && e[0] == '1') ? 0 : 1;
+#endif
+    __atomic_store_n(&g_emutls_fast, on, __ATOMIC_RELEASE);
+    return on;
+}
+
+/* For the boot trace (crashlog.cpp): 1 = on, 0 = off (reads the flag file if nothing did yet). */
+int ps4_emutls_fast(void);
+int ps4_emutls_fast(void) {
+    return emutls_fast_resolve();
+}
 
 //#include "int_util.h"
 
@@ -104,6 +147,9 @@ static pthread_key_t emutls_pthread_key;
 
 static void emutls_key_destructor(void* ptr) {
     emutls_address_array* array = (emutls_address_array*)ptr;
+    /* emutls-fast: libthr has cleared the key's value; this thread's array is going away. */
+    if (__atomic_load_n(&g_emutls_fast, __ATOMIC_RELAXED) == 1)
+        t_emutls_array = NULL;
     uintptr_t i;
     for (i = 0; i < array->size; ++i) {
         if (array->data[i])
@@ -141,6 +187,8 @@ static inline void emutls_check_array_set_size(emutls_address_array* array,
         abort();
     array->size = size;
     pthread_setspecific(emutls_pthread_key, (void*)array);
+    if (__atomic_load_n(&g_emutls_fast, __ATOMIC_RELAXED) == 1)
+        t_emutls_array = array;
 }
 
 /* Returns the new 'data' array size, number of elements,
@@ -175,10 +223,28 @@ static inline emutls_address_array* emutls_get_address_array(uintptr_t index) {
     return array;
 }
 
-void* __emutls_get_address(__emutls_control* control) {
+static __attribute__((noinline)) void* emutls_get_address_slow(__emutls_control* control) {
+    const int fast = emutls_fast_resolve();
     uintptr_t index = emutls_get_index(control);
     emutls_address_array* array = emutls_get_address_array(index);
+    /* emutls-fast: also for arrays created before the flag was read. */
+    if (fast)
+        t_emutls_array = array;
     if (array->data[index - 1] == NULL)
         array->data[index - 1] = emutls_allocate_object(control);
     return array->data[index - 1];
+}
+
+void* __emutls_get_address(__emutls_control* control) {
+    /* emutls-fast: the object exists already (the common case) -> no libkernel call. */
+    if (__builtin_expect(__atomic_load_n(&g_emutls_fast, __ATOMIC_RELAXED) == 1, 1)) {
+        const uintptr_t index = __atomic_load_n(&control->object.index, __ATOMIC_ACQUIRE);
+        emutls_address_array* const array = t_emutls_array;
+        if (__builtin_expect(index != 0 && array != NULL && index <= array->size, 1)) {
+            void* const object = array->data[index - 1];
+            if (__builtin_expect(object != NULL, 1))
+                return object;
+        }
+    }
+    return emutls_get_address_slow(control);
 }

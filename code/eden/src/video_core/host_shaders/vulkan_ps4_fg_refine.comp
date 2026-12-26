@@ -1,0 +1,127 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// 1.1.0 (agent BG) Smooth frames, optical-flow-lite pass 4 of 7: block matching on L0 (1/4 res).
+// One work group (64 threads) per 8x8 L0 block (32x32 pixels at 1080p). The window around the block
+// (FG_WIN texels on each side) of both frames goes to shared memory once. Candidates per direction:
+// 6 predictors (the block's coarse vector x4, its 4 neighbours' and zero) x the 5x5 offsets around
+// each = 150; cost = mean absolute difference + FG_LAMBDA_R per texel of motion, first minimum in
+// candidate order. Then a parabola through the raw costs left/right and up/down of the winner gives
+// the half-texel part. Output: vectors (fwd xy, bwd xy) and the winners' raw costs.
+// Reference: flow_ref.py (refine). Shared memory: 2 x 46 x 46 floats + 300 costs = 17.7 KiB.
+
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(binding = 0, r32f) uniform readonly image2D l0_h;
+layout(binding = 1, r32f) uniform readonly image2D l0_f;
+layout(binding = 2, rgba32f) uniform readonly image2D coarse_field;
+layout(binding = 3, rgba32f) uniform writeonly image2D field; // fwd xy, bwd xy (L0 texels)
+layout(binding = 4, rgba32f) uniform writeonly image2D costs; // raw cost fwd, bwd, 0, 0
+
+layout(push_constant) uniform Dims {
+    ivec4 lv;   // W0, H0, W1, H1
+    ivec4 grid; // CW, CH, RW, RH
+};
+
+const int FG_REFINE_R = 2;
+const int FG_WIN = 19;
+const float FG_LAMBDA_R = 0.0005;
+const int SIDE = 8 + 2 * FG_WIN;             // 46
+const int ESIDE = 2 * FG_REFINE_R + 1;       // 5
+const int CANDS = 6 * ESIDE * ESIDE;         // 150 per direction
+
+shared float win_h[SIDE * SIDE];
+shared float win_f[SIDE * SIDE];
+shared float cost[2 * CANDS];
+shared ivec2 pred[2][6];
+shared ivec2 best[2];
+shared float sub[2][5]; // raw cost at the winner -x, +x, -y, +y, and at the winner
+
+// Mean absolute difference of the block in frame A against frame B moved by v (|v| <= FG_WIN).
+float Sad(int dir, ivec2 v) {
+    v = clamp(v, ivec2(-FG_WIN), ivec2(FG_WIN));
+    float sad = 0.0;
+    for (int j = 0; j < 8; j++) {
+        for (int i = 0; i < 8; i++) {
+            const int ia = (j + FG_WIN) * SIDE + (i + FG_WIN);
+            const int ib = (j + FG_WIN + v.y) * SIDE + (i + FG_WIN + v.x);
+            const float a = dir == 0 ? win_h[ia] : win_f[ia];
+            const float b = dir == 0 ? win_f[ib] : win_h[ib];
+            sad += abs(a - b);
+        }
+    }
+    return sad * (1.0 / 64.0);
+}
+
+float Parabola(float cm, float c0, float cp) {
+    const float den = cm - 2.0 * c0 + cp;
+    return den > 1e-6 ? clamp(0.5 * (cm - cp) / den, -0.5, 0.5) : 0.0;
+}
+
+void main() {
+    const ivec2 block = ivec2(gl_WorkGroupID.xy);
+    const int tid = int(gl_LocalInvocationIndex);
+    const ivec2 origin = 8 * block - FG_WIN;
+    const ivec2 hi = lv.xy - 1;
+    for (int idx = tid; idx < SIDE * SIDE; idx += 64) {
+        const ivec2 q = clamp(origin + ivec2(idx % SIDE, idx / SIDE), ivec2(0), hi);
+        win_h[idx] = imageLoad(l0_h, q).r;
+        win_f[idx] = imageLoad(l0_f, q).r;
+    }
+    if (tid < 12) {
+        const int dir = tid / 6;
+        const int k = tid - dir * 6;
+        const ivec2 cb = block >> 1;
+        const ivec2 chi = grid.xy - 1;
+        ivec2 at = cb;
+        if (k == 1) at = ivec2(max(cb.x - 1, 0), cb.y);
+        if (k == 2) at = ivec2(min(cb.x + 1, chi.x), cb.y);
+        if (k == 3) at = ivec2(cb.x, max(cb.y - 1, 0));
+        if (k == 4) at = ivec2(cb.x, min(cb.y + 1, chi.y));
+        const vec4 c = imageLoad(coarse_field, at);
+        pred[dir][k] = k == 5 ? ivec2(0) : 4 * ivec2(dir == 0 ? c.xy : c.zw);
+    }
+    barrier();
+    for (int c = tid; c < 2 * CANDS; c += 64) {
+        const int dir = c / CANDS;
+        const int k = c - dir * CANDS;
+        const int e = k % (ESIDE * ESIDE);
+        const ivec2 v = clamp(pred[dir][k / (ESIDE * ESIDE)] + ivec2(e % ESIDE, e / ESIDE) - FG_REFINE_R,
+                              ivec2(-(FG_WIN - 1)), ivec2(FG_WIN - 1));
+        cost[c] = Sad(dir, v) + FG_LAMBDA_R * float(abs(v.x) + abs(v.y));
+    }
+    barrier();
+    if (tid < 2) {
+        int bi = 0;
+        float bc = cost[tid * CANDS];
+        for (int k = 1; k < CANDS; k++) {
+            const float v = cost[tid * CANDS + k];
+            if (v < bc) {
+                bc = v;
+                bi = k;
+            }
+        }
+        const int e = bi % (ESIDE * ESIDE);
+        best[tid] = clamp(pred[tid][bi / (ESIDE * ESIDE)] + ivec2(e % ESIDE, e / ESIDE) - FG_REFINE_R,
+                          ivec2(-(FG_WIN - 1)), ivec2(FG_WIN - 1));
+    }
+    barrier();
+    if (tid < 10) {
+        const int dir = tid / 5;
+        const int k = tid - dir * 5;
+        const ivec2 off = k == 0 ? ivec2(-1, 0) : k == 1 ? ivec2(1, 0) : k == 2 ? ivec2(0, -1) : k == 3 ? ivec2(0, 1) : ivec2(0);
+        sub[dir][k] = Sad(dir, best[dir] + off);
+    }
+    barrier();
+    if (tid == 0 && block.x < grid.z && block.y < grid.w) {
+        vec4 v;
+        v.x = float(best[0].x) + Parabola(sub[0][0], sub[0][4], sub[0][1]);
+        v.y = float(best[0].y) + Parabola(sub[0][2], sub[0][4], sub[0][3]);
+        v.z = float(best[1].x) + Parabola(sub[1][0], sub[1][4], sub[1][1]);
+        v.w = float(best[1].y) + Parabola(sub[1][2], sub[1][4], sub[1][3]);
+        imageStore(field, block, v);
+        imageStore(costs, block, vec4(sub[0][4], sub[1][4], 0.0, 0.0));
+    }
+}

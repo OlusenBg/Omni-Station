@@ -726,12 +726,53 @@ extern "C" __attribute__((weak)) void ps4_fault_bench_result(double us_per_fault
 // The calling thread's name as Common::SetCurrentThreadName registered it, or nullptr; a lock-free
 // lookup, safe in the fault handler (externals/ps4sup/sampler.cpp).
 extern "C" __attribute__((weak)) const char* ps4_sampler_thread_name();
+// 1.1.0 dmem-top (externals/ps4sup/dps4/ps4_runtime.cpp): long-lived direct memory from the top
+// (the GPU takes it from the bottom); same contract as sceKernelAllocateDirectMemory(0, total, ...).
+extern "C" __attribute__((weak)) int32_t ps4_dmem_alloc_top(size_t len, size_t align, int32_t type, off_t* phys_out);
 
 namespace {
 // 0.3.0 (agent N): the kind (PS4Arena::NoteFault) of this thread's last fastmem fault the arena
 // passed on to the JIT, read once by dynarmic's fault callback (ps4_fastmem_take_fault_kind) for
 // /data/switch-emu/jit-unmappable-block. Initial-exec TLS: nothing is allocated in the handler.
 __attribute__((tls_model("initial-exec"))) thread_local int t_ps4_last_fault_kind = -1;
+
+// 1.1.0 dram-commit-wait (agent AI; off: /data/switch-emu/dram-commit-wait-off). TotK ran direct
+// memory out during its opening movie: a DRAM chunk commit failed (0x80020023) in the fault
+// handler and the access then faulted for real. Now a thread whose commit fails, holding no arena
+// lock, sleeps 50 ms and retries the access (it faults again and tries again), for up to 3 s,
+// while the texture guard (texture_cache.h PS4Guard2, which reads the failure count below as a
+// "DRAM emergency") frees GPU memory. Then it fails exactly as before. Runs in the SIGSEGV
+// handler: initial-exec TLS, atomics, clock_gettime and nanosleep only; never a lock held while
+// sleeping. This thread's wait (0 = none) and its last retry, CLOCK_MONOTONIC ns:
+__attribute__((tls_model("initial-exec"))) thread_local uint64_t t_dram_wait_start_ns = 0;
+__attribute__((tls_model("initial-exec"))) thread_local uint64_t t_dram_wait_last_ns = 0;
+/// Failed DRAM chunk commits so far (every attempt, waiting or not): the guard's emergency signal.
+std::atomic<uint64_t> g_dram_commit_failures{0};
+/// Wait lines written so far (at most 32 per session).
+std::atomic<unsigned> g_dram_wait_lines{0};
+constexpr uint64_t kDramWaitMaxNs = 3000000000ULL;   ///< give up after 3 s, as before
+constexpr uint64_t kDramWaitStepNs = 50000000ULL;    ///< retry every 50 ms
+constexpr uint64_t kDramWaitGapNs = 500000000ULL;    ///< no retry for this long: that wait is over
+
+uint64_t DramWaitNowNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+}
+
+/// One line per wait (signal-safe enough: snprintf into the stack and ps4_boot_trace's single
+/// write, as the crash handler does; no LOG_*, no allocation).
+void EndDramWait(uint64_t end_ns, const char* how) {
+    const uint64_t waited_ms = (end_ns - t_dram_wait_start_ns) / 1000000ULL;
+    t_dram_wait_start_ns = 0;
+    if (!ps4_boot_trace || g_dram_wait_lines.fetch_add(1, std::memory_order_relaxed) >= 32)
+        return;
+    const char* const name = ps4_sampler_thread_name ? ps4_sampler_thread_name() : nullptr;
+    char line[200];
+    snprintf(line, sizeof(line), "host memory: 1.1.0 dram-commit-wait: %s waited %llu ms for direct memory: %s",
+             name ? name : "unnamed thread", (unsigned long long)waited_ms, how);
+    ps4_boot_trace(line);
+}
 
 // 0.1.9: the signal round-trip benchmark (PS4Arena::FaultBench). The handler only skips the
 // faulting 6-byte store; anything else goes to the handler that was there before.
@@ -818,6 +859,27 @@ public:
         backing_base = static_cast<u8*>(addr);
         backing_bytes = backing_size;
         chunk_phys.assign(backing_size / Chunk, -1);
+        chunk_source.assign(backing_size / Chunk, 0);
+        chunk_mapped.assign(backing_size / Chunk, 0);
+        {
+            // 1.1.0 dram-decommit (default on): read once, before the kernel frees any page.
+            struct stat decommit_st;
+            decommit_on = stat("/data/switch-emu/dram-decommit-off", &decommit_st) != 0;
+            Trace("host memory: 1.1.0 dram-decommit %s (default; off: dram-decommit-off; 2 MiB chunks of emulated "
+                  "DRAM the guest kernel has freed completely go back to direct memory)",
+                  decommit_on ? "on" : "off");
+        }
+        {
+            // 1.1.0 dram-commit-wait (default on): read once, before any fault can reach Commit.
+            struct stat wait_st;
+            commit_wait = stat("/data/switch-emu/dram-commit-wait-off", &wait_st) != 0;
+            Trace("host memory: 1.1.0 dram-commit-wait %s (default; off: dram-commit-wait-off; a failed DRAM "
+                  "commit waits up to 3 s for the texture guard to free memory before failing)",
+                  commit_wait ? "on" : "off");
+        }
+        // 1.1.0 dmem-top: its on/off line comes from ps4_runtime.cpp on first use (opt-in flag dmem-top).
+        Trace("host memory: 1.1.0 DRAM chunks are placed %s",
+              ps4_dmem_alloc_top ? "through dmem-top (from the top only with the opt-in flag file dmem-top)" : "first-fit (no dmem-top)");
         g_dram.store(this);
         MeasureBandwidth();
         FaultBench();
@@ -935,9 +997,39 @@ public:
     /// Fault on the backing range: commit the chunk and retry. False for any other address.
     bool HandleFault(uintptr_t address) {
         const uintptr_t offset = address - uintptr_t(backing_base);
-        if (backing_base && offset < backing_bytes)
-            return Commit(offset / Chunk, SourceHost) >= 0;
+        if (backing_base && offset < backing_bytes) {
+            if (Commit(offset / Chunk, SourceHost) >= 0) {
+                if (t_dram_wait_start_ns != 0)
+                    EndDramWait(DramWaitNowNs(), "recovered");
+                return true;
+            }
+            return WaitForDram(); // 1.1.0: no lock held here (Commit released commit_mutex)
+        }
         return HandleDeferredFault(address);
+    }
+
+    /// 1.1.0 dram-commit-wait (see t_dram_wait_start_ns): a commit just failed on a thread that
+    /// holds no arena lock. True: slept 50 ms, retry the access; false: give up as before (flag
+    /// off, the GPU thread - the guard that frees memory runs there - or 3 s gone).
+    bool WaitForDram() {
+        if (!commit_wait)
+            return false;
+        const char* const name = ps4_sampler_thread_name ? ps4_sampler_thread_name() : nullptr;
+        if (name && std::strcmp(name, "GPU") == 0)
+            return false;
+        const uint64_t now = DramWaitNowNs();
+        if (t_dram_wait_start_ns != 0 && now - t_dram_wait_last_ns > kDramWaitGapNs)
+            EndDramWait(t_dram_wait_last_ns, "recovered (the access went through)");
+        if (t_dram_wait_start_ns == 0)
+            t_dram_wait_start_ns = now;
+        if (now - t_dram_wait_start_ns >= kDramWaitMaxNs) {
+            EndDramWait(now, "gave up, failing the access as before");
+            return false;
+        }
+        t_dram_wait_last_ns = now;
+        timespec step{0, long(kDramWaitStepNs)};
+        nanosleep(&step, nullptr);
+        return true;
     }
 
     /// A JIT access to a deferred block of the fastmem view: commit its chunk and map every
@@ -948,7 +1040,7 @@ public:
         if (!virtual_base || offset >= arena_size)
             return false;
         const u64 lock_start = __rdtsc();
-        std::scoped_lock lk{mutex};
+        std::unique_lock lk{mutex}; // 1.1.0: unique_lock, released before a dram-commit-wait sleep
         const u64 lock_ticks = __rdtsc() - lock_start;
         const auto it = blocks.find(offset / HostPage);
         if (!lazy_map || it == blocks.end() || !it->second.deferred) {
@@ -958,8 +1050,12 @@ public:
         }
         const size_t chunk_index = size_t(it->second.applied_page - 1) * GuestPage / Chunk;
         const off_t phys = Commit(chunk_index, SourceJit);
-        if (phys < 0)
-            return false;
+        if (phys < 0) {
+            lk.unlock(); // 1.1.0 dram-commit-wait: never sleep holding the arena lock
+            return WaitForDram();
+        }
+        if (t_dram_wait_start_ns != 0)
+            EndDramWait(DramWaitNowNs(), "recovered");
         // Blocks are mapped in runs: consecutive guest blocks on consecutive backing with the same
         // protection become one kernel call (a heap's blocks usually are - one call per chunk).
         u64 run_index = 0, run_count = 0;
@@ -992,7 +1088,9 @@ public:
                 run_prot = b.applied_prot;
                 run_count = 1;
             }
+            AccountMapped(b, -1);
             b.deferred = false;
+            AccountMapped(b, +1); // 1.1.0 dram-decommit: now a real mapping of the chunk
             deferred_blocks--;
             deferred_mapped++;
         };
@@ -1006,6 +1104,70 @@ public:
             list->second.clear(); // keeps its storage: nothing is freed in the signal handler
         }
         return true;
+    }
+
+
+    /// 1.1.0 dram-decommit (agent AM; off: /data/switch-emu/dram-decommit-off). Emulated DRAM
+    /// was committed 2 MiB at a time and never given back: TotK's DRAM only grew (2.7 GiB) until
+    /// direct memory ran out. The guest kernel's page heap calls this (k_page_heap.cpp FreeBlock,
+    /// through ps4_dram_free_range) with a range of at least 2 MiB that just became free in it,
+    /// holding the pool lock - so no allocation can hand those pages out until this returns.
+    /// Every whole committed chunk in the range goes back to direct memory and its backing range
+    /// becomes a reserved hole again, exactly as before its first use: a later access by anyone
+    /// (a stale host pointer, the GPU thread, a new owner of the pages) faults and HandleFault
+    /// commits a fresh, zeroed chunk. The one mapping that can't re-fault that way is the fastmem
+    /// view (a direct alias of the physical memory, which another user could get after the
+    /// release): a chunk any fastmem block still maps (chunk_mapped, kept under `mutex`, which
+    /// this takes first) is left alone. The kernel unmaps before it frees (Operate's Unmap closes
+    /// its page group on exit), so that should not happen; it is counted. Lock order: kernel pool
+    /// lock -> mutex -> commit_mutex, the same order Update and HandleDeferredFault use (the arena
+    /// never calls into the kernel). Not called from a signal handler.
+    void DecommitFreeRange(size_t offset, size_t length) {
+        if (!decommit_on || !backing_base || offset >= backing_bytes)
+            return;
+        length = std::min(length, backing_bytes - offset);
+        const size_t first = (offset + Chunk - 1) / Chunk, end = (offset + length) / Chunk;
+        if (first >= end)
+            return;
+        std::scoped_lock lk{mutex};
+        std::scoped_lock commit_lk{commit_mutex};
+        size_t freed = 0;
+        for (size_t chunk = first; chunk < end; chunk++) {
+            if (chunk_phys[chunk] < 0)
+                continue;
+            if (virtual_base && chunk_mapped[chunk] != 0) {
+                decommit_skipped_mapped++;
+                continue;
+            }
+            void* const addr = backing_base + chunk * Chunk;
+            // Same steps as an Update unmap: drop the mapping, keep the range reserved.
+            if (sceKernelMunmap(addr, Chunk) != 0) {
+                decommit_failed++; // still mapped and committed: leave it as it is
+                continue;
+            }
+            void* hole = addr;
+            sceKernelReserveVirtualRange(&hole, Chunk, MapFixed, Chunk);
+            if (sceKernelReleaseDirectMemory(chunk_phys[chunk], Chunk) != 0)
+                decommit_failed++; // unmapped but not released: lost, as if it had stayed committed
+            const u8 source = u8(chunk_source[chunk] & ~DecommittedBit);
+            if (source < 4 && committed_by[source] != 0)
+                committed_by[source]--;
+            chunk_source[chunk] = DecommittedBit;
+            chunk_phys[chunk] = -1;
+            committed_chunks--;
+            decommitted_chunks++;
+            freed++;
+        }
+        // A line per 64 MiB given back (at most 32): totals, and how much came back into use.
+        if (freed != 0 && decommitted_chunks - decommit_reported >= 32 && decommit_lines < 32) {
+            decommit_lines++;
+            decommit_reported = decommitted_chunks;
+            Trace("host memory: 1.1.0 dram-decommit: %zu MiB of freed emulated DRAM given back so far (%zu MiB "
+                  "used again since), %zu MiB committed now; skipped %zu chunks still in the fastmem view, %zu "
+                  "kernel errors",
+                  decommitted_chunks * Chunk >> 20, recommitted_chunks * Chunk >> 20, committed_chunks * Chunk >> 20,
+                  decommit_skipped_mapped, decommit_failed);
+        }
     }
 
     u8* backing_base{};
@@ -1228,7 +1390,9 @@ private:
                     void* hole = addr;
                     r = sceKernelReserveVirtualRange(&hole, size, MapFixed, HostPage);
                     for (u64 i = 0; i < run_count; i++) {
-                        blocks[run_start + i].deferred = true;
+                        Block& deferred_block = blocks[run_start + i];
+                        AccountMapped(deferred_block, -1); // 1.1.0 dram-decommit: a hole, not a mapping
+                        deferred_block.deferred = true;
                         deferred_by_chunk[chunk_index].push_back(run_start + i);
                     }
                     deferred_blocks += run_count;
@@ -1266,6 +1430,7 @@ private:
                 continue;
             }
             Block& b = it->second;
+            AccountMapped(b, -1); // 1.1.0 dram-decommit: re-counted below, after the change
             const auto [page, prot] = Desired(b);
             Action action = Action::None;
             if (page == 0 && b.applied_page != 0)
@@ -1308,6 +1473,7 @@ private:
                 b.applied_page = page;
                 b.applied_prot = prot;
             }
+            AccountMapped(b, +1);
             if (b.applied_page == 0 && b.page[0] == 0 && b.page[1] == 0 && b.page[2] == 0 && b.page[3] == 0)
                 blocks.erase(it);
         }
@@ -1454,6 +1620,18 @@ private:
         return size_t(page - 1) * GuestPage / Chunk;
     }
 
+    /// 1.1.0 dram-decommit: chunk_mapped bookkeeping around a change of a block's applied_page /
+    /// deferred (call with -1 before, +1 after; caller holds mutex). A block counts while it
+    /// really maps its chunk or is about to (applied_page set, not deferred) - an over-count at
+    /// worst (a failed kernel map), never an under-count, so DecommitFreeRange stays safe.
+    void AccountMapped(const Block& b, int delta) {
+        if (b.applied_page == 0 || b.deferred)
+            return;
+        const size_t chunk = ChunkOf(b.applied_page);
+        if (chunk < chunk_mapped.size())
+            chunk_mapped[chunk] += u32(delta);
+    }
+
     /// Direct memory offset of a backing chunk, allocating, mapping and zeroing it on first use;
     /// -1 when direct memory is exhausted. Safe in a signal handler: nothing here touches
     /// uncommitted backing, so the thread holding the lock never faults into it.
@@ -1462,8 +1640,12 @@ private:
         if (chunk_phys[chunk] >= 0)
             return chunk_phys[chunk];
         off_t phys = 0;
-        int32_t r = sceKernelAllocateDirectMemory(0, off_t(sceKernelGetDirectMemorySize()), Chunk, Chunk,
-                                                  WbOnion, &phys);
+        // 1.1.0 dmem-top (opt-in flag file dmem-top; off = the same call as before): DRAM chunks from the top
+        // (for an A/B; the host simulation found it worse than first-fit, see ps4_runtime.cpp).
+        int32_t r = ps4_dmem_alloc_top
+                        ? ps4_dmem_alloc_top(Chunk, Chunk, WbOnion, &phys)
+                        : sceKernelAllocateDirectMemory(0, off_t(sceKernelGetDirectMemorySize()), Chunk, Chunk,
+                                                        WbOnion, &phys);
         void* addr = backing_base + chunk * Chunk;
         if (r == 0) {
             // Fresh DRAM reads as zero, as with Eden's memfd backing. Zero it through a mapping of
@@ -1486,13 +1668,18 @@ private:
             }
         }
         if (r != 0) {
-            if (commit_failures++ < 8)
+            g_dram_commit_failures.fetch_add(1, std::memory_order_relaxed); // 1.1.0: the guard's emergency
+            // Retries of a dram-commit-wait don't use up the 8 lines (and LOG_* in the handler).
+            if (t_dram_wait_start_ns == 0 && commit_failures++ < 8)
                 Trace("host memory: committing DRAM chunk at %p failed (%#x), %zu MiB committed", addr, unsigned(r),
                       committed_chunks * Chunk >> 20);
             return -1;
         }
         chunk_phys[chunk] = phys;
         committed_by[source]++;
+        if (chunk_source[chunk] & DecommittedBit)
+            recommitted_chunks++; // 1.1.0 dram-decommit: used again after it was given back
+        chunk_source[chunk] = u8(source);
         if (source == SourceHost) {
             // Which host thread (0.3.0-dev2: TotK had 1632 of 1852 MiB committed by host code).
             const char* const name = ps4_sampler_thread_name ? ps4_sampler_thread_name() : nullptr;
@@ -1508,7 +1695,8 @@ private:
             } // slot HostThreadSlots - 1: "other threads"
             host_threads[slot].chunks++;
         }
-        if (++committed_chunks % 128 == 0)
+        // (1.1.0: committed_chunks can fall now - dram-decommit - so the line marks new highs only.)
+        if (++committed_chunks > committed_high && (committed_high = committed_chunks) % 128 == 0)
             // 0.3.0: by whom - "host" is the GPU thread, services or the FS reading or writing
             // DRAM nobody touched before (a texture upload of never-written memory commits it).
             Trace("host memory: %zu MiB of emulated DRAM committed (by guest code %zu, fastmem mapping %zu, "
@@ -1561,7 +1749,20 @@ public:
 
 private:
     std::mutex commit_mutex;
+    bool commit_wait{true}; ///< 1.1.0 dram-commit-wait (flag file dram-commit-wait-off turns it off)
     std::vector<off_t> chunk_phys; ///< direct memory offset per backing chunk; -1 = not committed
+    /// 1.1.0 dram-decommit (under commit_mutex): who committed each chunk (Source*, for the
+    /// committed_by figures), | DecommittedBit once it has been given back.
+    std::vector<u8> chunk_source;
+    static constexpr u8 DecommittedBit = 0x80;
+    /// 1.1.0 dram-decommit (under mutex): fastmem view blocks that really map each chunk
+    /// (applied_page set, not deferred). Never lower than the true count while mutex is free.
+    std::vector<u32> chunk_mapped;
+    bool decommit_on{true};          ///< 1.1.0 dram-decommit (file dram-decommit-off turns it off)
+    size_t committed_high{};         ///< highest committed_chunks so far (the 128-chunk trace lines)
+    size_t decommitted_chunks{}, recommitted_chunks{}, decommit_skipped_mapped{}, decommit_failed{};
+    size_t decommit_reported{};      ///< decommitted_chunks at the last trace line
+    unsigned decommit_lines{};
     size_t committed_chunks{};
     unsigned commit_failures{};
     size_t reserved_bytes{}; ///< fastmem reservation (arena_size rounded down to a power of two)
@@ -1580,6 +1781,20 @@ private:
     u64 update_ticks{}, kernel_ticks{}, last_report_tsc{}; // TSC ticks: time in Update / in its kernel calls
     int logged_maps{};
 };
+
+/// 1.1.0 dram-commit-wait: failed DRAM chunk commits so far (texture_cache.h PS4Guard2 treats a
+/// change as a DRAM emergency). Lock-free.
+extern "C" unsigned long long ps4_dram_commit_failures() {
+    return g_dram_commit_failures.load(std::memory_order_relaxed);
+}
+
+/// 1.1.0 dram-decommit: [offset, offset + size) of the emulated DRAM (backing offsets) just became
+/// free in the guest kernel's page heap (k_page_heap.cpp, pool lock held). Gives back the whole
+/// 2 MiB chunks in it that are committed (PS4Arena::DecommitFreeRange).
+extern "C" void ps4_dram_free_range(unsigned long long offset, unsigned long long size) {
+    if (HostMemory::PS4Arena* const arena = HostMemory::PS4Arena::g_dram.load())
+        arena->DecommitFreeRange(size_t(offset), size_t(size));
+}
 
 /// Called first by the SIGSEGV/SIGBUS handlers (dynarmic's, sparse_large_vector's swap handler):
 /// true when the fault was on uncommitted emulated DRAM, now committed - retry the access.

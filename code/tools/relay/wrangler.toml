@@ -1,0 +1,39 @@
+# Omni-Station diagnosis relay (Cloudflare Worker) - see README.md for the exact setup commands.
+# The GitHub token is NOT here: it is a Worker secret (wrangler secret put GITHUB_TOKEN).
+name = "omni-station-relay"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# The public address the PS4 app sends to (https://report.omni-station.com/v1/report).
+routes = [
+  { pattern = "report.omni-station.com", custom_domain = true }
+]
+
+[vars]
+GITHUB_REPO = "OlusenBg/Omni-Station"
+MAX_PER_INSTALL_PER_DAY = "5"          # reports one install may send per day (UTC)
+MAX_PER_DAY = "300"                    # all reports together per day: the hard ceiling (issues + comments)
+NEW_ISSUES_STOP_AT = "200"             # no new issues once today's total reaches this; comments go on to MAX_PER_DAY
+MAX_COMMENTS_PER_ISSUE_PER_DAY = "10"  # new comments on one issue per day
+# (KV free plan: 1000 writes a day; each filed report writes 3 keys, so keep MAX_PER_DAY at 300 or less)
+
+[[kv_namespaces]]
+binding = "RELAY_KV"
+id = "PUT_THE_ID_FROM_wrangler_kv_namespace_create_HERE"
+
+# Local testing against a test repository: wrangler dev --env test
+[env.test]
+name = "omni-station-relay-test"
+routes = []
+
+[env.test.vars]
+GITHUB_REPO = "OlusenBg/omni-station-relay-test"
+MAX_PER_INSTALL_PER_DAY = "50"
+MAX_PER_DAY = "300"
+NEW_ISSUES_STOP_AT = "200"
+MAX_COMMENTS_PER_ISSUE_PER_DAY = "50"
+ACCEPT_TEST_BUILDS = "1"               # also take test builds numbered XX.YY (package-eden.sh); never in production
+
+[[env.test.kv_namespaces]]
+binding = "RELAY_KV"
+id = "PUT_THE_ID_FROM_wrangler_kv_namespace_create_HERE"

@@ -25,4 +25,13 @@ struct UploadStats {
 
 inline UploadStats upload_stats;
 
+// 1.1.0 (agent BB): add to a counter that only ONE thread ever writes (readers only load it), with
+// a plain load + store instead of a locked read-modify-write. In Odyssey (profile-110b d14-smo) the
+// `lock add` of uniform_bytes after each per-draw uniform copy was the GPU thread's single hottest
+// instruction (1.2% of its samples): a locked instruction waits for every earlier store (the
+// uniform data just copied into the mapped stream buffer) to drain. Stats only, no behaviour.
+inline void AddSingleWriter(std::atomic<u64>& counter, u64 value) {
+    counter.store(counter.load(std::memory_order_relaxed) + value, std::memory_order_relaxed);
+}
+
 } // namespace VideoCommon

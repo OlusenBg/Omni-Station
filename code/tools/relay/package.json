@@ -1,0 +1,12 @@
+{
+  "name": "omni-station-relay",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Opt-in diagnosis reports from Omni-Station to GitHub issues (Cloudflare Worker)",
+  "scripts": {
+    "test": "node --test test/",
+    "dev": "wrangler dev --env test",
+    "deploy": "wrangler deploy"
+  }
+}
